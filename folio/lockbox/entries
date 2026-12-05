@@ -1,0 +1,4 @@
+#!/bin/sh
+# The Lockbox submenu's entries. Folio shows the same ones on every folder;
+# ./run answers with a notice when one doesn't fit the folder's state.
+printf '%s\n' '{"items":[{"id":"lock","name":"Lock"},{"id":"unlock","name":"Unlock"},{"id":"remove","name":"Remove Lock"}]}'

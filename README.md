@@ -16,8 +16,8 @@ omarchy plugin add https://github.com/jebin2/omarchy-lockbox.git --enable
 ```
 
 `setup` installs gocryptfs if needed, puts `lockbox` on your PATH, adds the
-Folio menu (Lock Folder, Unlock, Remove Lock, and a Locked Folders section in
-the sidebar), and makes the "Locked - open to unlock" file open the password
+Folio menu (a Lockbox submenu on every folder with Lock, Unlock and Remove
+Lock, and a Locked Folders section in the sidebar), and makes the "Locked - open to unlock" file open the password
 box. `lockbox uninstall` takes all that away again and never touches your
 locked folders.
 

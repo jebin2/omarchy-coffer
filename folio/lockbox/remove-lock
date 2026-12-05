@@ -1,2 +1,0 @@
-#!/bin/bash
-lockbox gui remove-lock "$(dirname -- "$1")"

@@ -536,7 +536,8 @@ cmd_remove_lock() {
   mode=$(reg_get "$dir" mode)
   [[ $(reg_get "$dir" state) == ok ]] || die "unfinished; run lockbox doctor first"
   if is_mounted "$dir"; then
-    lock_one "$dir" 0 || die "$dir is in use; close it first"
+    [[ -z $(users_of "$dir" files) ]] || die "files in $dir are open in: $(users_of "$dir" files | tr '\n' ' ')"
+    lock_one "$dir" 1 || die "$dir couldn't be locked first"
   fi
   read_password "Password for $(basename -- "$dir")"
   local tmp="$RUNTIME/remove-$(echo -n "$dir" | sha256sum | cut -c1-16)"
@@ -752,6 +753,7 @@ cmd_setup() {
   mkdir -p "$HOME/.local/bin" "$data/folio/plugins" "$data/mime/packages" "$data/applications"
   ln -sfn "$ROOT/bin/lockbox" "$HOME/.local/bin/lockbox"
   ln -sfn "$ROOT/folio/lockbox" "$data/folio/plugins/lockbox"
+  ln -sfn "$ROOT/folio/lockbox-folders" "$data/folio/plugins/lockbox-folders"
   cp -f "$ROOT/desktop/omarchy-lockbox.xml" "$data/mime/packages/omarchy-lockbox.xml"
   update-mime-database "$data/mime" >/dev/null 2>&1 || warn "update-mime-database failed"
   sed "s|@LOCKBOX@|$HOME/.local/bin/lockbox|" "$ROOT/desktop/lockbox-open.desktop" >"$data/applications/lockbox-open.desktop"
@@ -764,7 +766,7 @@ cmd_setup() {
 cmd_uninstall() {
   local data=${XDG_DATA_HOME:-$HOME/.local/share} dir
   omarchy plugin disable jebin2.lockbox >/dev/null 2>&1 || true
-  rm -f "$data/folio/plugins/lockbox" "$data/mime/packages/omarchy-lockbox.xml" "$data/applications/lockbox-open.desktop"
+  rm -f "$data/folio/plugins/lockbox" "$data/folio/plugins/lockbox-folders" "$data/mime/packages/omarchy-lockbox.xml" "$data/applications/lockbox-open.desktop"
   update-mime-database "$data/mime" >/dev/null 2>&1 || true
   update-desktop-database "$data/applications" >/dev/null 2>&1 || true
   [[ $(readlink "$HOME/.local/bin/lockbox" 2>/dev/null) == "$ROOT/bin/lockbox" ]] && rm -f "$HOME/.local/bin/lockbox"

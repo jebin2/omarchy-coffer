@@ -1,17 +1,10 @@
 {
-  "Locked Folders": "Locked Folders",
-  "Lock Folder": "Lock Folder",
-  "Unlock": "Unlock",
-  "Remove Lock": "Remove Lock",
-  "Locking %1…": "Locking %1…",
-  "Unlocking…": "Unlocking…",
-  "Removing the lock…": "Removing the lock…",
-  "Locked": "Locked",
-  "Unlocked": "Unlocked",
-  "Needs attention": "Needs attention",
-  "Folder": "Folder",
-  "locked": "locked",
+  "Lockbox": "Lockbox",
+  "%1…": "%1…",
   "Locked.": "Locked.",
   "Already locked.": "Already locked.",
-  "Lock removed.": "Lock removed."
+  "Already unlocked.": "Already unlocked.",
+  "This folder isn't locked.": "This folder isn't locked.",
+  "Lock removed.": "Lock removed.",
+  "This folder needs attention: run lockbox doctor": "This folder needs attention: run lockbox doctor"
 }
