@@ -41,8 +41,8 @@ BarWidget {
   function readRegistry(text) {
     var paths = []
     try {
-      var boxes = JSON.parse(text).lockboxes || {}
-      for (var path in boxes)
+      const boxes = JSON.parse(text).lockboxes || {}
+      for (const path in boxes)
         if (typeof path === "string" && path.charAt(0) === "/" && boxes[path] && boxes[path].state === "ok")
           paths.push(path)
     } catch (e) {
@@ -55,8 +55,8 @@ BarWidget {
   function readMounts(text) {
     var found = {}
     var lines = String(text).split("\n")
-    for (var i = 0; i < lines.length; ++i) {
-      var fields = lines[i].split(" ")
+    for (let i = 0; i < lines.length; ++i) {
+      const fields = lines[i].split(" ")
       if (fields.length > 2 && fields[2] === "fuse.gocryptfs")
         found[unescapeMount(fields[1])] = true
     }

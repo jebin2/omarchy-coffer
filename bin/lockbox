@@ -20,8 +20,12 @@ RUNTIME=${LOCKBOX_RUNTIME:-${XDG_RUNTIME_DIR:-/tmp/lockbox-$EUID}/lockbox}
 THUMBS=${LOCKBOX_THUMBNAILS:-${XDG_CACHE_HOME:-$HOME/.cache}/thumbnails}
 RECENT=${LOCKBOX_RECENT:-${XDG_DATA_HOME:-$HOME/.local/share}/recently-used.xbel}
 
-# Never leave a core dump that could hold a password.
+ROOT=$(cd "$(dirname "$(realpath "$0")")/.." && pwd)
+
+# Never leave a core dump that could hold a password, and keep everything we
+# create (registry, runtime folders, request files) private to the user.
 ulimit -c 0
+umask 077
 
 PW=""
 trap 'PW=""' EXIT
@@ -64,7 +68,7 @@ setting() { # setting KEY DEFAULT
 # {"version":1,"lockboxes":{"/abs/dir":{"store":..,"mode":"755","state":"ok"}}}
 
 reg_init() {
-  mkdir -p -m 700 "$CONFIG_DIR" "$RUNTIME"
+  mkdir -p "$CONFIG_DIR" "$RUNTIME"
   [[ -f $REGISTRY ]] || echo '{"version":1,"lockboxes":{}}' >"$REGISTRY"
 }
 
@@ -81,8 +85,12 @@ reg_write() { # reg_write JQ-FILTER ARGS...
   jq "$@" "$filter" "$REGISTRY" >"$tmp" && mv -f "$tmp" "$REGISTRY"
 }
 
+# The $d, $k… below are jq variables, passed with --arg.
+# shellcheck disable=SC2016
 reg_set() { reg_write '.lockboxes[$d][$k] = $v' --arg d "$1" --arg k "$2" --arg v "$3"; }
+# shellcheck disable=SC2016
 reg_add() { reg_write '.lockboxes[$d] = {store: $s, mode: $m, state: $st}' --arg d "$1" --arg s "$2" --arg m "$3" --arg st "$4"; }
+# shellcheck disable=SC2016
 reg_del() { reg_write 'del(.lockboxes[$d])' --arg d "$1"; }
 reg_dirs() { jq -r '.lockboxes | keys[]' "$REGISTRY"; }
 
@@ -187,16 +195,16 @@ mount_store() { # mount_store STORE MOUNTPOINT IDLE
 # mount's gocryptfs is stopped, which takes the key out of memory at once.
 # A lazy unmount is only ever used once that process is gone.
 unmount_dir() { # unmount_dir DIR FORCE(0/1)
-  local dir=$1 force=$2 pid i
+  local dir=$1 force=$2 pid
   is_mounted "$dir" || return 0
   fusermount3 -u -- "$dir" 2>/dev/null && return 0
   (( force )) || return 2
   pid=$(gocryptfs_pid "$dir") || pid=""
   if [[ -n $pid ]]; then
     kill -TERM "$pid" 2>/dev/null || true
-    for i in $(seq 30); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+    for _ in $(seq 30); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
     kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
-    for i in $(seq 20); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+    for _ in $(seq 20); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
   fi
   if is_mounted "$dir"; then
     # The server is gone (key with it); this only drops the dead mount entry.
@@ -240,6 +248,7 @@ if os.path.isfile(recent):
     if new != text:
         tmp = recent + ".lockbox-tmp"
         with open(tmp, "w", encoding="utf-8") as fh: fh.write(new)
+        os.chmod(tmp, os.stat(recent).st_mode & 0o7777)
         os.replace(tmp, recent)
 PY
 }
@@ -272,12 +281,12 @@ make_locked_shell() { # DIR MODE: empty read-only folder with the placeholder
 
 PROG_FILE="" PROG_DIR_PATH="" PROG_ACTION="" PROG_NOTIFY_ID="" PROG_LAST="" PROG_LAST_TIME=0
 
-progress_id() { echo -n "$1" | sha256sum | cut -c1-16; }
+path_id() { printf '%s' "$1" | sha256sum | cut -c1-16; }
 
 progress_start() { # progress_start ACTION DIR
   PROG_ACTION=$1 PROG_DIR_PATH=$2
-  mkdir -p -m 700 -- "$RUNTIME/progress"
-  PROG_FILE="$RUNTIME/progress/$(progress_id "$2").json"
+  mkdir -p -- "$RUNTIME/progress"
+  PROG_FILE="$RUNTIME/progress/$(path_id "$2").json"
   PROG_NOTIFY_ID=""
   progress_update starting 0
 }
@@ -324,6 +333,12 @@ progress_end() { # progress_end MESSAGE
     [[ -n $PROG_NOTIFY_ID ]] && replace=(-r "$PROG_NOTIFY_ID")
     notify-send "${replace[@]}" -a Lockbox -i folder-locked "Lockbox" "$1" 2>/dev/null || true
   fi
+}
+
+# What differs between SRC and DST, content (checksums) and metadata, both
+# ways; nothing when the copy is exact. The top folder itself is left out.
+copy_differences() { # copy_differences SRC DST
+  rsync -aHXc --numeric-ids --delete -n --out-format='%i %n' -- "$1/" "$2/" | grep -v ' \./$' || true
 }
 
 # rsync SRC/ DST/ with progress: rsync's own running percentage.
@@ -378,7 +393,7 @@ refuse_path() { # why DIR can't be locked, or nothing
   [[ -n $special ]] && { echo "it holds a device or socket file ($special)"; return; }
   local users
   users=$(users_of "$dir" files)
-  [[ -n $users ]] && { echo "files in it are open in: $(echo $users)"; return; }
+  [[ -n $users ]] && { echo "files in it are open in: ${users//$'\n'/ }"; return; }
   return 0
 }
 
@@ -437,9 +452,9 @@ cmd_lock_folder() {
   reg_add "$dir" "$store" "$mode" creating
   printf '%s\n' "$PW" | gocryptfs -init -q -- "$store" >/dev/null || { rollback_create "$dir"; die "could not create the encrypted store"; }
 
-  local tmp="$RUNTIME/convert-$(echo -n "$dir" | sha256sum | cut -c1-16)"
-  mkdir -p -m 700 -- "$tmp"
-  local err
+  local tmp err
+  tmp="$RUNTIME/convert-$(path_id "$dir")"
+  mkdir -p -- "$tmp"
   err=$(mount_store "$store" "$tmp" 0) || { rollback_create "$dir"; die "could not open the new store: $err"; }
 
   # Copy in, then verify both content (checksums) and metadata, both ways.
@@ -448,7 +463,7 @@ cmd_lock_folder() {
   fi
   local diff
   progress_update checking 100
-  diff=$(rsync -aHXc --numeric-ids --delete -n --out-format='%i %n' -- "$dir/" "$tmp/" | grep -v ' \./$' || true)
+  diff=$(copy_differences "$dir" "$tmp")
   if [[ -n $diff ]]; then
     fusermount3 -u -- "$tmp" || true; rollback_create "$dir"
     die "verification failed; $dir is untouched. Differences:"$'\n'"$diff"
@@ -487,7 +502,8 @@ cmd_lock_folder() {
 rollback_create() { # undo a conversion whose original is still in place
   local dir=$1 store
   store=$(reg_get "$dir" store)
-  local tmp="$RUNTIME/convert-$(echo -n "$dir" | sha256sum | cut -c1-16)"
+  local tmp
+  tmp="$RUNTIME/convert-$(path_id "$dir")"
   is_mounted "$tmp" && fusermount3 -u -z -- "$tmp" 2>/dev/null
   rmdir -- "$tmp" 2>/dev/null || true
   [[ -n $store && -d $store && $store == */.*.lockbox ]] && rm -rf --one-file-system -- "$store"
@@ -603,7 +619,7 @@ cmd_status() {
   while IFS= read -r dir; do
     [[ -z $dir ]] && continue
     state=$(reg_get "$dir" state) percent=""
-    prog="$RUNTIME/progress/$(progress_id "$dir").json"
+    prog="$RUNTIME/progress/$(path_id "$dir").json"
     if [[ -f $prog ]] && kill -0 "$(jq -r '.pid // 0' "$prog" 2>/dev/null)" 2>/dev/null; then
       shown=$(jq -r 'if .action == "remove" then "removing" else "locking" end' "$prog")
       percent=$(jq -r 'if .phase == "checking" then "checking" else (.percent | tostring) end' "$prog")
@@ -632,11 +648,11 @@ cmd_remove_lock() {
     lock_one "$dir" 1 || die "$dir couldn't be locked first"
   fi
   read_password "Password for $(basename -- "$dir")"
-  local tmp="$RUNTIME/remove-$(echo -n "$dir" | sha256sum | cut -c1-16)"
-  local out
+  local tmp out
+  tmp="$RUNTIME/remove-$(path_id "$dir")"
   out="$(dirname -- "$dir")/.$(basename -- "$dir").unlocking"
   [[ -e $out ]] && die "$out exists; run lockbox doctor"
-  mkdir -p -m 700 -- "$tmp"
+  mkdir -p -- "$tmp"
   err=$(mount_store "$store" "$tmp" 0) || { PW=""; rmdir -- "$tmp"; [[ $err == "wrong password" ]] && die_password "$err"; die "$err"; }
   PW=""
   say "Removing the lock from $dir…"
@@ -648,7 +664,7 @@ cmd_remove_lock() {
   fi
   local diff
   progress_update checking 100
-  diff=$(rsync -aHXc --numeric-ids --delete -n --out-format='%i %n' -- "$tmp/" "$out/" | grep -v ' \./$' || true)
+  diff=$(copy_differences "$tmp" "$out")
   fusermount3 -u -- "$tmp" && rmdir -- "$tmp"
   [[ -z $diff ]] || { rm -rf --one-file-system -- "$out"; die "verification failed; still locked"; }
   reg_set "$dir" state removing
@@ -704,8 +720,13 @@ cmd_check() {
   local dir
   dir=$(registered_dir "$1")
   read_password "Password for $(basename -- "$dir")"
-  printf '%s\n' "$PW" | gocryptfs -fsck -q -- "$(reg_get "$dir" store)" && say "No problems found." || { PW=""; die "problems found (see above)"; }
-  PW=""
+  if printf '%s\n' "$PW" | gocryptfs -fsck -q -- "$(reg_get "$dir" store)"; then
+    PW=""
+    say "No problems found."
+  else
+    PW=""
+    die "problems found (see above)"
+  fi
 }
 
 cmd_scan() {
@@ -823,6 +844,7 @@ cmd_watch_sleep_once() {
     exec dbus-monitor --system \
       "type='signal',sender='org.freedesktop.login1',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'"
   }
+  # shellcheck disable=SC2153 # set by coproc
   local events_pid=$EVENTS_PID
   while IFS= read -r line <&"${EVENTS[0]}"; do
     if [[ $line == *"boolean true"* ]]; then
@@ -863,8 +885,6 @@ cmd_watch_screen() {
 
 # ---------------------------------------------------------------- desktop
 
-ROOT=$(cd "$(dirname "$(realpath "$0")")/.." && pwd)
-
 # Ask the shell's password card to unlock, lock-folder or remove-lock DIR and
 # wait for the outcome. Prints Folio's JSON result: {"path"/"notice"} on
 # success, {"error"} on failure, {} when cancelled.
@@ -878,7 +898,7 @@ cmd_gui() {
     *) die "gui: unknown action $action" ;;
   esac
   reqdir="${XDG_RUNTIME_DIR:?}/lockbox/requests"
-  mkdir -p -m 700 -- "$reqdir"
+  mkdir -p -- "$reqdir"
   find "$reqdir" -type f -mmin +720 -delete 2>/dev/null || true
   file="$reqdir/$(date +%s%N)-$$"
   reply=$(omarchy-shell jebin2.lockbox "$method" "$dir" "$file" 2>/dev/null) || reply=""
