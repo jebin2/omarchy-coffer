@@ -6,7 +6,20 @@
   "author": "jebin2",
   "license": "MIT",
   "description": "Lock any folder with a password. Files are encrypted with gocryptfs and unreadable while locked, even by root.",
-  "kinds": ["service"],
+  "kinds": [
+    "service",
+    "bar-widget"
+  ],
   "keepLoaded": true,
-  "entryPoints": { "service": "Service.qml" }
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "LockboxWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Lockbox",
+    "description": "Unlock and lock your locked folders; the lock opens while any is unlocked.",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
 }

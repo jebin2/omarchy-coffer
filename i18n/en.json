@@ -10,5 +10,15 @@
   "error.notShared": "Not your Lockbox password",
   "error.mismatch": "Didn't match, try again",
   "error.failed": "Something went wrong",
-  "cancel": "Cancel"
+  "cancel": "Cancel",
+  "tooltip.none": "Lockbox: no locked folders",
+  "tooltip.allLocked": "Lockbox: all folders locked",
+  "tooltip.unlocked": {
+    "one": "Lockbox: %1 folder unlocked",
+    "other": "Lockbox: %1 folders unlocked"
+  },
+  "menu.none": "No locked folders yet. In Folio, right-click a folder › Lockbox › Lock / Unlock.",
+  "menu.unlock": "Unlock %1",
+  "menu.lock": "Lock %1",
+  "menu.lockAll": "Lock All"
 }
