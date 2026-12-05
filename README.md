@@ -4,8 +4,12 @@ Lock any folder on Omarchy with a password. The folder stays where it is; its
 files are encrypted with [gocryptfs](https://github.com/rfjakob/gocryptfs) and
 only readable while unlocked, not even by root while locked.
 
-Status: early. The `lockbox` command, the password box and the Folio menu
-work; the lock-screen and suspend watcher and the bar icon are still to come.
+Status: early. The `lockbox` command, the password box, the Folio menu and
+the watcher work; the bar icon is still to come.
+
+Folders lock again on their own: after 10 minutes unused, before every
+suspend or hibernate, at logout, and when the screen locks (a folder with a
+file still open gets 5 minutes, then is locked anyway).
 See [DESIGN.md](DESIGN.md).
 
 ## Install

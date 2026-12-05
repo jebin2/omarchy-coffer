@@ -1,7 +1,7 @@
 # Omarchy Lockbox: design
 
-Status: v2 accepted (2026-12-05). Step 1 done: `bin/lockbox` CLI, `tests/run.sh` 75/75
-passing (sandboxed). Next: watcher, Folio plugin, bar panel, `setup`/`uninstall`.
+Status (2026-12-06): CLI, password card (shell plugin), Folio submenu + sidebar, watcher
+(omarchy-lockbox.service) and setup/uninstall done; `tests/run.sh` 86/86. Next: bar icon.
 v2: **any folder can be locked** (v1 had one fixed `~/Secret`).
 Name: **Lockbox** (decided 2026-12-05), plugin id `jebin2.lockbox`, CLI `lockbox`.
 

@@ -142,6 +142,41 @@ check "still 555 after idle unmount" test "$(mode "$D")" = 555
 refute "nothing can be written after idle unmount" bash -c "echo x > '$D/leak.txt'"
 rm -f "$LOCKBOX_CONFIG_DIR/config"
 
+echo "== watcher: screen lock"
+export LOCKBOX_SCREEN_LOCKED_CMD="test -e $T/screen-locked" LOCKBOX_POLL=0.3 LOCKBOX_GRACE=3
+"$LB" watch-screen </dev/null >/dev/null 2>&1 & watcher=$!
+lbpw "$P1" unlock "$D" >/dev/null
+sleep 1
+check "stays unlocked while the screen isn't locked" mounted "$D"
+touch "$T/screen-locked"; sleep 1.5
+refute "locked once the screen locks" mounted "$D"
+lbpw "$P1" unlock "$D" >/dev/null
+exec 5<"$D/a.txt"; sleep 1.5
+check "with a file open: left unlocked at first" mounted "$D"
+sleep 3.5
+refute "  forced once the grace period is over" mounted "$D"
+exec 5<&-
+rm -f "$T/screen-locked"
+kill $watcher 2>/dev/null; wait $watcher 2>/dev/null
+unset LOCKBOX_SCREEN_LOCKED_CMD LOCKBOX_POLL LOCKBOX_GRACE
+
+echo "== going to sleep (hurry mode)"
+lbpw "$P1" unlock "$D" >/dev/null
+exec 5<"$D/a.txt"
+mkdir -p "$T/work-store" "$LOCKBOX_RUNTIME/convert-test"
+printf 'w\n' | gocryptfs -init -q -- "$T/work-store" >/dev/null
+printf 'w\n' | gocryptfs -q -- "$T/work-store" "$LOCKBOX_RUNTIME/convert-test" >/dev/null
+( exec 9>"$LOCKBOX_RUNTIME/.lock"; flock 9; sleep 30 ) & holder=$!
+sleep 0.3
+start=$SECONDS
+LOCKBOX_URGENT=1 lb lock --all --force >/dev/null 2>&1
+check "finishes quickly even while another command holds the lock" test $((SECONDS - start)) -le 6
+refute "  folder locked despite an open file" mounted "$D"
+refute "  a Lock Folder's temporary mount is closed too" mounted "$LOCKBOX_RUNTIME/convert-test"
+exec 5<&-
+kill $holder 2>/dev/null; wait $holder 2>/dev/null
+rmdir "$LOCKBOX_RUNTIME/convert-test" 2>/dev/null
+
 echo "== shared and own passwords"
 mkdir "$HOME/docs/Photos" "$HOME/docs/Diary"; echo p >"$HOME/docs/Photos/p.txt"; echo d >"$HOME/docs/Diary/d.txt"
 check "second folder with the shared password" lbpw "$P1" lock-folder "$HOME/docs/Photos"
