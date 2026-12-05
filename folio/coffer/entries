@@ -1,4 +1,4 @@
 #!/bin/sh
-# The Lockbox submenu's entries. Folio shows the same ones on every folder,
+# The Coffer submenu's entries. Folio shows the same ones on every folder,
 # so locking and unlocking share one entry that does what fits the folder.
 printf '%s\n' '{"items":[{"id":"toggle","name":"Lock / Unlock"},{"id":"remove","name":"Remove Lock"}]}'

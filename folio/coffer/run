@@ -1,0 +1,27 @@
+#!/bin/bash
+# Coffer submenu: FOLIO_TARGET is toggle or remove; $1 is the folder.
+dir=$(realpath -m -- "$1")
+state=$(coffer status --json | jq -r --arg p "$dir" '.[] | select(.path == $p) | .state')
+
+notice() { jq -cn --arg n "$1" '{notice: $n}'; }
+error() { jq -cn --arg e "$1" '{error: $e}'; exit 1; }
+
+[[ $state == unfinished ]] && error "This folder needs attention: run coffer doctor"
+[[ $state == locking || $state == removing ]] && error "Coffer is still working on this folder"
+
+case ${FOLIO_TARGET:-} in
+  toggle)
+    case $state in
+      locked) coffer gui unlock "$dir" ;;
+      unlocked)
+        if err=$(coffer lock "$dir" 2>&1); then notice "Locked."
+        else error "$(tail -1 <<<"$err" | sed 's/^coffer: //; s/^Still unlocked: //')"; fi ;;
+      *) coffer gui lock-folder "$dir" ;;
+    esac ;;
+  remove)
+    case $state in
+      locked|unlocked) coffer gui remove-lock "$dir" ;;
+      *) notice "This folder isn't locked." ;;
+    esac ;;
+  *) error "Unknown Coffer entry" ;;
+esac

@@ -1,3 +1,0 @@
-#!/bin/bash
-# Folio poll (every 5 s): Lockbox builds the whole answer itself.
-lockbox status --folio 2>/dev/null || echo '{}'

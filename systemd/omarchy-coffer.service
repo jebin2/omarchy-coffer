@@ -1,5 +1,5 @@
 [Unit]
-Description=Lockbox: lock folders before sleep, on screen lock and at logout
+Description=Coffer: lock folders before sleep, on screen lock and at logout
 # Screen lock is read from Hyprland, so wait for the session's environment,
 # as Omarchy's own omarchy-sleep-lock.service does.
 After=dbus.socket wayland-session-waitenv.service
@@ -9,9 +9,9 @@ ConditionEnvironment=WAYLAND_DISPLAY
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/lockbox watch
+ExecStart=%h/.local/bin/coffer watch
 # Logging out or stopping the watcher locks everything.
-ExecStop=%h/.local/bin/lockbox lock --all --force
+ExecStop=%h/.local/bin/coffer lock --all --force
 Restart=always
 RestartSec=2
 # Never write a core dump: it could hold a folder's key.

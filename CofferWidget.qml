@@ -5,12 +5,12 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 
-// Lockbox in the bar: a lock that opens while any folder is unlocked, and a
+// Coffer in the bar: a lock that opens while any folder is unlocked, and a
 // small menu to unlock or lock each one. State is read straight from the
 // registry and the mount table, so showing it runs no commands.
 BarWidget {
   id: root
-  moduleName: "jebin2.lockbox"
+  moduleName: "jebin2.coffer"
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
@@ -26,7 +26,7 @@ BarWidget {
   property bool popupOpen: false
   function close() { popupOpen = false }
 
-  readonly property string configDir: (Quickshell.env("XDG_CONFIG_HOME") || (Quickshell.env("HOME") + "/.config")) + "/omarchy-lockbox"
+  readonly property string configDir: (Quickshell.env("XDG_CONFIG_HOME") || (Quickshell.env("HOME") + "/.config")) + "/omarchy-coffer"
 
   function baseName(path) {
     var parts = String(path).split("/")
@@ -41,7 +41,7 @@ BarWidget {
   function readRegistry(text) {
     var paths = []
     try {
-      const boxes = JSON.parse(text).lockboxes || {}
+      const boxes = JSON.parse(text).coffers || {}
       for (const path in boxes)
         if (typeof path === "string" && path.charAt(0) === "/" && boxes[path] && boxes[path].state === "ok")
           paths.push(path)
@@ -64,7 +64,7 @@ BarWidget {
   }
 
   FileView {
-    path: root.configDir + "/lockboxes.json"
+    path: root.configDir + "/coffers.json"
     watchChanges: true
     printErrors: false
     onLoaded: root.readRegistry(text())
@@ -102,8 +102,8 @@ BarWidget {
   Timer { id: refreshSoon; interval: 600; onTriggered: mounts.reload() }
 
   function toggle(folder) {
-    if (folder.unlocked) run(["lockbox", "lock", folder.path])
-    else run(["omarchy-shell", "jebin2.lockbox", "unlock", folder.path, ""])
+    if (folder.unlocked) run(["coffer", "lock", folder.path])
+    else run(["omarchy-shell", "jebin2.coffer", "unlock", folder.path, ""])
     root.close()
   }
 
@@ -118,7 +118,7 @@ BarWidget {
       : (root.unlockedCount > 0 ? strings.tn("tooltip.unlocked", root.unlockedCount).arg(Commons.I18n.formatNumber(root.unlockedCount))
                                 : strings.t("tooltip.allLocked"))
     onPressed: function(mouseButton) {
-      if (mouseButton === Qt.MiddleButton && root.unlockedCount > 0) root.run(["lockbox", "lock", "--all"])
+      if (mouseButton === Qt.MiddleButton && root.unlockedCount > 0) root.run(["coffer", "lock", "--all"])
       else { mounts.reload(); root.popupOpen = !root.popupOpen }
     }
   }
@@ -169,7 +169,7 @@ BarWidget {
         visible: root.unlockedCount > 1
         text: strings.t("menu.lockAll")
         onContentWidthChanged: menu.widest = Math.max(menu.widest, contentWidth)
-        onTriggered: { root.run(["lockbox", "lock", "--all"]); root.close() }
+        onTriggered: { root.run(["coffer", "lock", "--all"]); root.close() }
       }
     }
   }

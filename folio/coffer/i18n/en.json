@@ -1,0 +1,11 @@
+{
+  "Coffer": "Coffer",
+  "%1…": "%1…",
+  "Locked.": "Locked.",
+  "This folder isn't locked.": "This folder isn't locked.",
+  "Lock removed.": "Lock removed.",
+  "This folder needs attention: run coffer doctor": "This folder needs attention: run coffer doctor",
+  "Lock / Unlock": "Lock / Unlock",
+  "Remove Lock": "Remove Lock",
+  "Coffer is still working on this folder": "Coffer is still working on this folder"
+}

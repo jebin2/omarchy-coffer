@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=Lockbox
+Name=Coffer
 Comment=Unlock a locked folder
-Exec=@LOCKBOX@ open %f
+Exec=@COFFER@ open %f
 Icon=folder-locked
-MimeType=application/x-omarchy-lockbox;
+MimeType=application/x-omarchy-coffer;
 NoDisplay=true
 Terminal=false

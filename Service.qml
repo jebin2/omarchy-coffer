@@ -6,9 +6,9 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 
-// Lockbox's password card. Folio's plugin and the placeholder file ask for it
-// over IPC (omarchy-shell jebin2.lockbox unlock PATH RESULT): the card asks
-// for the password and runs `lockbox` itself, the password going over stdin
+// Coffer's password card. Folio's plugin and the placeholder file ask for it
+// over IPC (omarchy-shell jebin2.coffer unlock PATH RESULT): the card asks
+// for the password and runs `coffer` itself, the password going over stdin
 // and never anywhere else, so a wrong one shakes the card and is asked again.
 // When a request is settled, the outcome is written as JSON to RESULT, a file
 // in the requester's private runtime folder, for the command waiting on it.
@@ -38,7 +38,7 @@ Item {
   property bool errorFlash: false
   property string errorText: ""
   property int shakeOffset: 0
-  // Set once lockbox says the password is right and the long copy started:
+  // Set once coffer says the password is right and the long copy started:
   // the card goes, and the outcome is still written when it finishes.
   property bool released: false
 
@@ -56,7 +56,7 @@ Item {
 
   // Only files in our own runtime folder may be written, whatever IPC says.
   function validResult(file) {
-    var base = runtimeDir() + "/lockbox/requests/"
+    var base = runtimeDir() + "/coffer/requests/"
     return runtimeDir() !== "" && file.indexOf(base) === 0 && file.indexOf("/..") < 0 && /^[A-Za-z0-9._-]+$/.test(file.slice(base.length))
   }
 
@@ -73,7 +73,7 @@ Item {
   }
 
   ShellIpc {
-    target: "jebin2.lockbox"
+    target: "jebin2.coffer"
     function unlock(path: string, result: string): string { return root.request("unlock", path, result) }
     function lockFolder(path: string, result: string): string { return root.request("lock-folder", path, result) }
     function removeLock(path: string, result: string): string { return root.request("remove-lock", path, result) }
@@ -131,7 +131,7 @@ Item {
     firstEntry = ""
     submitted = true
     errorFlash = false
-    var args = ["lockbox", "--stdin", current.action]
+    var args = ["coffer", "--stdin", current.action]
     if (current.action === "lock-folder" && step === "repeat") args.push("--own-password")
     args.push(current.path)
     runner.secret = entered + "\n"
@@ -172,7 +172,7 @@ Item {
 
   Process {
     id: countProc
-    command: ["lockbox", "status", "--json"]
+    command: ["coffer", "status", "--json"]
     stdout: StdioCollector { id: countOut; waitForEnd: true }
     onExited: function(exitCode) {
       var count = 0
@@ -198,7 +198,7 @@ Item {
       stdinEnabled = false
     }
     onExited: function(exitCode) {
-      var err = String(runnerErr.text || "").trim().split("\n").pop().replace(/^lockbox: /, "")
+      var err = String(runnerErr.text || "").trim().split("\n").pop().replace(/^coffer: /, "")
       if (exitCode === 3 && !root.released) {
         root.fail(root.current && root.current.action === "lock-folder" ? strings.t("error.notShared") : strings.t("error.wrong"))
         return
@@ -231,7 +231,7 @@ Item {
     visible: root.dialogVisible
     anchors { top: true; bottom: true; left: true; right: true }
     color: "transparent"
-    WlrLayershell.namespace: "jebin2-lockbox"
+    WlrLayershell.namespace: "jebin2-coffer"
     WlrLayershell.layer: WlrLayer.Overlay
     WlrLayershell.keyboardFocus: WlrKeyboardFocus.Exclusive
     exclusionMode: ExclusionMode.Ignore

@@ -1,8 +1,8 @@
 #!/bin/bash
-# Lockbox: lock any folder with a password (gocryptfs). See DESIGN.md.
+# Coffer: lock any folder with a password (gocryptfs). See DESIGN.md.
 #
 # A locked folder DIR keeps its place. Its files live encrypted in the hidden
-# sibling .DIR.lockbox; while locked, DIR is read-only and holds only a
+# sibling .DIR.coffer; while locked, DIR is read-only and holds only a
 # placeholder file; unlocking mounts the decrypted view over DIR.
 #
 # Passwords only ever travel over stdin to gocryptfs: never argv, environment,
@@ -12,13 +12,15 @@ set -euo pipefail
 shopt -s nullglob
 
 VERSION=0.1.0
-PLACEHOLDER="Locked - open to unlock.lockbox"
-CONFIG_DIR=${LOCKBOX_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/omarchy-lockbox}
-REGISTRY=$CONFIG_DIR/lockboxes.json
+PLACEHOLDER="Locked - open to unlock.coffer"
+CONFIG_DIR=${COFFER_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/omarchy-coffer}
+REGISTRY=$CONFIG_DIR/coffers.json
 CONFIG=$CONFIG_DIR/config
-RUNTIME=${LOCKBOX_RUNTIME:-${XDG_RUNTIME_DIR:-/tmp/lockbox-$EUID}/lockbox}
-THUMBS=${LOCKBOX_THUMBNAILS:-${XDG_CACHE_HOME:-$HOME/.cache}/thumbnails}
-RECENT=${LOCKBOX_RECENT:-${XDG_DATA_HOME:-$HOME/.local/share}/recently-used.xbel}
+# Never under /tmp: another account could create a predictable folder there
+# first and own what we put in it. XDG_RUNTIME_DIR is private to the user.
+RUNTIME=${COFFER_RUNTIME:-${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/coffer}}
+THUMBS=${COFFER_THUMBNAILS:-${XDG_CACHE_HOME:-$HOME/.cache}/thumbnails}
+RECENT=${COFFER_RECENT:-${XDG_DATA_HOME:-$HOME/.local/share}/recently-used.xbel}
 
 # The plugin folder; only setup and uninstall need it (find_root).
 ROOT=""
@@ -34,16 +36,16 @@ trap 'PW=""' EXIT
 
 # ---------------------------------------------------------------- output
 
-die() { echo "lockbox: $*" >&2; exit 1; }
+die() { echo "coffer: $*" >&2; exit 1; }
 # Exit 3 means the password was wrong, so a password box can ask again.
-die_password() { echo "lockbox: $*" >&2; exit 3; }
+die_password() { echo "coffer: $*" >&2; exit 3; }
 say() { echo "$*"; }
-warn() { echo "lockbox: $*" >&2; }
+warn() { echo "coffer: $*" >&2; }
 interactive() { [[ -t 0 && -t 2 ]]; }
 
 notify() {
-  [[ -n ${LOCKBOX_NO_NOTIFY:-} ]] && return 0
-  notify-send -a Lockbox -i folder-locked "Lockbox" "$1" 2>/dev/null || true
+  [[ -n ${COFFER_NO_NOTIFY:-} ]] && return 0
+  notify-send -a Coffer -i folder-locked "Coffer" "$1" 2>/dev/null || true
 }
 
 confirm() {
@@ -56,7 +58,7 @@ confirm() {
 }
 
 # Tests only: stop at a named step, as a crash would.
-fail_point() { [[ ${LOCKBOX_TEST_FAIL_AT:-} == "$1" ]] && exit 99 || true; }
+fail_point() { [[ ${COFFER_TEST_FAIL_AT:-} == "$1" ]] && exit 99 || true; }
 
 # ---------------------------------------------------------------- config
 
@@ -67,18 +69,22 @@ setting() { # setting KEY DEFAULT
 }
 
 # ---------------------------------------------------------------- registry
-# {"version":1,"lockboxes":{"/abs/dir":{"store":..,"mode":"755","state":"ok"}}}
+# {"version":1,"coffers":{"/abs/dir":{"store":..,"mode":"755","state":"ok"}}}
 
 reg_init() {
+  [[ -n $RUNTIME ]] || die "XDG_RUNTIME_DIR isn't set (run coffer from your desktop session)"
   [[ -d $CONFIG_DIR && -d $RUNTIME ]] || mkdir -p "$CONFIG_DIR" "$RUNTIME"
-  [[ -f $REGISTRY ]] || echo '{"version":1,"lockboxes":{}}' >"$REGISTRY"
+  # Ours alone: not a link someone planted, not owned or writable by others.
+  [[ ! -L $RUNTIME && -O $RUNTIME && $(stat -c %a -- "$RUNTIME") == 700 ]] \
+    || die "$RUNTIME must be your own private folder (mode 700, not a link)"
+  [[ -f $REGISTRY ]] || echo '{"version":1,"coffers":{}}' >"$REGISTRY"
 }
 
 reg_get() { # reg_get DIR KEY
-  jq -r --arg d "$1" --arg k "$2" '.lockboxes[$d][$k] // empty' "$REGISTRY"
+  jq -r --arg d "$1" --arg k "$2" '.coffers[$d][$k] // empty' "$REGISTRY"
 }
 
-reg_has() { jq -e --arg d "$1" '.lockboxes | has($d)' "$REGISTRY" >/dev/null; }
+reg_has() { jq -e --arg d "$1" '.coffers | has($d)' "$REGISTRY" >/dev/null; }
 
 reg_write() { # reg_write JQ-FILTER ARGS...
   local filter=$1; shift
@@ -89,33 +95,33 @@ reg_write() { # reg_write JQ-FILTER ARGS...
 
 # The $d, $k… below are jq variables, passed with --arg.
 # shellcheck disable=SC2016
-reg_set() { reg_write '.lockboxes[$d][$k] = $v' --arg d "$1" --arg k "$2" --arg v "$3"; }
+reg_set() { reg_write '.coffers[$d][$k] = $v' --arg d "$1" --arg k "$2" --arg v "$3"; }
 # shellcheck disable=SC2016
-reg_add() { reg_write '.lockboxes[$d] = {store: $s, mode: $m, state: $st}' --arg d "$1" --arg s "$2" --arg m "$3" --arg st "$4"; }
+reg_add() { reg_write '.coffers[$d] = {store: $s, mode: $m, state: $st}' --arg d "$1" --arg s "$2" --arg m "$3" --arg st "$4"; }
 # shellcheck disable=SC2016
-reg_del() { reg_write 'del(.lockboxes[$d])' --arg d "$1"; }
-reg_dirs() { jq -r '.lockboxes | keys[]' "$REGISTRY"; }
+reg_del() { reg_write 'del(.coffers[$d])' --arg d "$1"; }
+reg_dirs() { jq -r '.coffers | keys[]' "$REGISTRY"; }
 # "STATE<tab>DIR" for every locked folder, from one read of the registry.
-reg_states() { jq -r '.lockboxes | to_entries[] | "\(.value.state // "")\t\(.key)"' "$REGISTRY"; }
+reg_states() { jq -r '.coffers | to_entries[] | "\(.value.state // "")\t\(.key)"' "$REGISTRY"; }
 
-# One operation at a time, across every lockbox command.
+# One operation at a time, across every coffer command.
 take_lock() {
   exec 9>"$RUNTIME/.lock"
-  if [[ -n ${LOCKBOX_URGENT:-} ]]; then
+  if [[ -n ${COFFER_URGENT:-} ]]; then
     # Going to sleep: no waiting behind a long Lock Folder. Locking under it
     # is safe: a conversion whose copy breaks rolls itself back.
     flock -w 2 9 || true
     return 0
   fi
-  flock -w 60 9 || die "another lockbox command is still running"
+  flock -w 60 9 || die "another coffer command is still running"
 }
 
 # ---------------------------------------------------------------- paths
 
 abspath() { realpath -m -- "$1"; }
-store_for() { echo "$(dirname -- "$1")/.$(basename -- "$1").lockbox"; }
+store_for() { echo "$(dirname -- "$1")/.$(basename -- "$1").coffer"; }
 
-registered_dir() { # resolve DIR argument to a registered lockbox
+registered_dir() { # resolve DIR argument to a registered coffer
   local dir
   dir=$(abspath "$1")
   reg_has "$dir" || die "not a locked folder: $dir"
@@ -241,7 +247,7 @@ unmount_dir() { # unmount_dir DIR FORCE(0/1)
 # Runs while DIR is still unlocked, since it needs the file names.
 clean_traces() {
   local -a bound=()
-  [[ -n ${LOCKBOX_URGENT:-} ]] && bound=(timeout 3)
+  [[ -n ${COFFER_URGENT:-} ]] && bound=(timeout 3)
   "${bound[@]}" python3 -I - "$1" "$THUMBS" "$RECENT" <<'PY' || warn "could not clean thumbnails/recent files"
 import hashlib, os, re, sys, urllib.parse
 root, thumbs, recent = sys.argv[1:4]
@@ -267,7 +273,7 @@ if os.path.isfile(recent):
     pattern = re.compile(r'\s*<bookmark href="' + prefix + r'(?:/[^"]*)?"[^>]*?(?:/>|>.*?</bookmark>)', re.S)
     new = pattern.sub("", text)
     if new != text:
-        tmp = recent + ".lockbox-tmp"
+        tmp = recent + ".coffer-tmp"
         with open(tmp, "w", encoding="utf-8") as fh: fh.write(new)
         os.chmod(tmp, os.stat(recent).st_mode & 0o7777)
         os.replace(tmp, recent)
@@ -278,10 +284,10 @@ PY
 
 placeholder_text() {
   cat <<EOF
-This folder is locked by Lockbox. Its files are encrypted.
+This folder is locked by Coffer. Its files are encrypted.
 
 Open this file, use "Unlock" in Folio, or run:
-  lockbox unlock '$1'
+  coffer unlock '$1'
 EOF
 }
 
@@ -336,10 +342,10 @@ progress_update() { # progress_update PHASE PERCENT
   PROG_LAST=$shown PROG_LAST_TIME=$SECONDS
   if interactive; then
     printf '\r\033[K%s' "$shown" >&2
-  elif [[ -z ${LOCKBOX_NO_NOTIFY:-} ]]; then
+  elif [[ -z ${COFFER_NO_NOTIFY:-} ]]; then
     local -a replace=()
     [[ -n $PROG_NOTIFY_ID ]] && replace=(-r "$PROG_NOTIFY_ID")
-    PROG_NOTIFY_ID=$(notify-send -p "${replace[@]}" -a Lockbox -i folder-locked "Lockbox" "$shown" 2>/dev/null) || PROG_NOTIFY_ID=""
+    PROG_NOTIFY_ID=$(notify-send -p "${replace[@]}" -a Coffer -i folder-locked "Coffer" "$shown" 2>/dev/null) || PROG_NOTIFY_ID=""
   fi
 }
 
@@ -349,10 +355,10 @@ progress_end() { # progress_end MESSAGE
   PROG_FILE=""
   if interactive; then
     printf '\r\033[K' >&2
-  elif [[ -z ${LOCKBOX_NO_NOTIFY:-} && -n $1 ]]; then
+  elif [[ -z ${COFFER_NO_NOTIFY:-} && -n $1 ]]; then
     local -a replace=()
     [[ -n $PROG_NOTIFY_ID ]] && replace=(-r "$PROG_NOTIFY_ID")
-    notify-send "${replace[@]}" -a Lockbox -i folder-locked "Lockbox" "$1" 2>/dev/null || true
+    notify-send "${replace[@]}" -a Coffer -i folder-locked "Coffer" "$1" 2>/dev/null || true
   fi
 }
 
@@ -386,10 +392,18 @@ refuse_path() { # why DIR can't be locked, or nothing
   [[ $dir == "$home" ]] && { echo "that is your home folder"; return; }
   [[ $home == "$dir"/* ]] && { echo "it contains your home folder"; return; }
   for sys in /bin /boot /dev /etc /lib /lib64 /opt /proc /root /run /sbin /srv /sys /tmp /usr /var; do
-    [[ $dir == "$sys" || $dir == "$sys"/* ]] && [[ ${LOCKBOX_ALLOW_SYSTEM:-} != 1 ]] && { echo "it is a system folder"; return; }
+    [[ $dir == "$sys" || $dir == "$sys"/* ]] && [[ ${COFFER_ALLOW_SYSTEM:-} != 1 ]] && { echo "it is a system folder"; return; }
   done
   [[ -O $dir ]] || { echo "it isn't yours"; return; }
   [[ -w $(dirname -- "$dir") ]] || { echo "its parent folder isn't writable"; return; }
+  # The store and the original sit next to the folder for a while: another
+  # account that may rename things there could swap them (a sticky folder
+  # stops that).
+  local pmode
+  pmode=$(stat -c %a -- "$(dirname -- "$dir")")
+  if (( (8#$pmode & 8#022) && !(8#$pmode & 8#1000) )); then
+    echo "other accounts can write to $(dirname -- "$dir")"; return
+  fi
   is_mounted "$dir" && { echo "it is a mountpoint already"; return; }
   [[ $(stat -f -c %T -- "$dir") == fuseblk || $(stat -f -c %T -- "$dir") == fuse* ]] && { echo "it is on a FUSE filesystem"; return; }
   if [[ $(stat -f -c %T -- "$dir") == btrfs ]] && [[ $(stat -c %i -- "$dir") == 256 ]]; then
@@ -448,13 +462,13 @@ cmd_lock_folder() {
   avail=$(df -B1 --output=avail -- "$(dirname -- "$dir")" | tail -1)
   (( avail > size + size / 10 + 10485760 )) || die "not enough free space: need about $(( (size + size/10) / 1048576 )) MB"
 
-  # Shared password: if other lockboxes exist, the password should open one.
+  # Shared password: if other coffers exist, the password should open one.
   local -a existing=()
   mapfile -t existing < <(reg_dirs)
   if (( OWN_PASSWORD )) || (( ${#existing[@]} == 0 )); then
     read_password "New password for $(basename -- "$dir")" confirm
   else
-    read_password "Lockbox password"
+    read_password "Coffer password"
     local ok=0 other
     for other in "${existing[@]}"; do
       password_opens "$(reg_get "$other" store)" && { ok=1; break; }
@@ -464,14 +478,14 @@ cmd_lock_folder() {
         confirm "That password opens none of your other locked folders. Make it this folder's own password?" \
           || die "cancelled (use --own-password to give it its own)"
       elif (( ! ASSUME_YES )); then
-        die_password "that isn't your Lockbox password (use --own-password to give this folder its own)"
+        die_password "that isn't your Coffer password (use --own-password to give this folder its own)"
       fi
     fi
   fi
 
   say "Locking $dir…"
   progress_start lock "$dir"
-  trap 'PW=""; progress_end "Locking $(basename -- "$dir") stopped: run lockbox doctor if it says so"' EXIT
+  trap 'PW=""; progress_end "Locking $(basename -- "$dir") stopped: run coffer doctor if it says so"' EXIT
   mkdir -m 700 -- "$store"
   reg_add "$dir" "$store" "$mode" creating
   printf '%s\n' "$PW" | gocryptfs -init -q -- "$store" >/dev/null || { rollback_create "$dir"; die "could not create the encrypted store"; }
@@ -493,13 +507,16 @@ cmd_lock_folder() {
     die "verification failed; $dir is untouched. Differences:"$'\n'"$diff"
   fi
   fusermount3 -u -- "$tmp" && rmdir -- "$tmp"
+  # rsync gave the mount's top folder, which is the store itself, the
+  # original's mode (often 755): keep the store to ourselves.
+  chmod 700 -- "$store"
   reg_set "$dir" state copied
   fail_point copied
 
   # Swap: the original moves aside, the folder becomes the locked shell.
   local old
   old="$(dirname -- "$dir")/.$(basename -- "$dir").plain-old"
-  [[ -e $old ]] && die "$old exists; run lockbox doctor"
+  [[ -e $old ]] && die "$old exists; run coffer doctor"
   mv -T -- "$dir" "$old"
   make_locked_shell "$dir"
   reg_set "$dir" state swapped
@@ -517,7 +534,7 @@ cmd_lock_folder() {
     say "Without the password AND this key, these files can't be recovered:"
     printf '%s\n' "$PW" | gocryptfs-xray -dumpmasterkey "$store/gocryptfs.conf" 2>/dev/null | sed 's/^/  /'
   else
-    say "Get its recovery key with: lockbox recovery-key '$dir'"
+    say "Get its recovery key with: coffer recovery-key '$dir'"
   fi
   say "Note: copies deleted from disk may linger in free space until TRIM; for very"
   say "sensitive files, lock an empty folder first and move them in afterwards."
@@ -530,14 +547,14 @@ rollback_create() { # undo a conversion whose original is still in place
   tmp="$RUNTIME/convert-$(path_id "$dir")"
   is_mounted "$tmp" && fusermount3 -u -z -- "$tmp" 2>/dev/null
   rmdir -- "$tmp" 2>/dev/null || true
-  [[ -n $store && -d $store && $store == */.*.lockbox ]] && rm -rf --one-file-system -- "$store"
+  [[ -n $store && -d $store && $store == */.*.coffer ]] && rm -rf --one-file-system -- "$store"
   reg_del "$dir"
 }
 
 unlock_one() { # unlock_one DIR (uses $PW) -> 0 ok, 1 failed (message on stdout)
   local dir=$1 store idle err
   is_mounted "$dir" && return 0
-  [[ $(reg_get "$dir" state) == ok ]] || { echo "unfinished, run lockbox doctor"; return 1; }
+  [[ $(reg_get "$dir" state) == ok ]] || { echo "unfinished, run coffer doctor"; return 1; }
   store=$(reg_get "$dir" store)
   idle=$(reg_get "$dir" idle); idle=${idle:-$(setting idle 10m)}
   [[ -f $store/gocryptfs.conf ]] || { echo "store missing: $store"; return 1; }
@@ -564,7 +581,7 @@ cmd_unlock() {
       [[ -n $dir ]] && ! is_mounted "$dir" && locked+=("$dir")
     done < <(reg_dirs)
     (( ${#locked[@]} )) || { say "Nothing is locked."; return 0; }
-    read_password "Lockbox password"
+    read_password "Coffer password"
     for dir in "${locked[@]}"; do
       if msg=$(unlock_one "$dir"); then say "Unlocked $dir"; else failed+=("$dir ($msg)"); fi
     done
@@ -611,7 +628,7 @@ lock_one() { # lock_one DIR FORCE -> 0 locked, 2 busy
 cmd_lock() {
   local -a dirs=() busy=()
   local dir rc
-  (( ALL )) && [[ -n ${LOCKBOX_URGENT:-} ]] && stop_work_mounts
+  (( ALL )) && [[ -n ${COFFER_URGENT:-} ]] && stop_work_mounts
   if (( ALL )); then
     mapfile -t dirs < <(reg_states | sed -n 's/^ok\t//p')
   else
@@ -689,7 +706,7 @@ cmd_status() {
       | {path: .[0], state: .[1]} + (if (.[2] // "") == "" then {} elif .[2] == "checking" then {progress: "checking"} else {progress: (.[2] | tonumber)} end)]
       | '"$folio"
   else
-    (( ${#rows[@]} )) || { say "No locked folders. Lock one with: lockbox lock-folder DIR"; return 0; }
+    (( ${#rows[@]} )) || { say "No locked folders. Lock one with: coffer lock-folder DIR"; return 0; }
     printf '%s\n' "${rows[@]}" | awk -F'\t' '{p = ($3 == "" ? "" : ($3 == "checking" ? " (checking)" : " (" $3 "%)")); printf "%-9s %s%s\n", $2, $1, p}'
   fi
 }
@@ -699,7 +716,7 @@ cmd_remove_lock() {
   dir=$(registered_dir "$1")
   store=$(reg_get "$dir" store)
   mode=$(reg_get "$dir" mode)
-  [[ $(reg_get "$dir" state) == ok ]] || die "unfinished; run lockbox doctor first"
+  [[ $(reg_get "$dir" state) == ok ]] || die "unfinished; run coffer doctor first"
   if is_mounted "$dir"; then
     [[ -z $(users_of "$dir" files) ]] || die "files in $dir are open in: $(users_of "$dir" files | tr '\n' ' ')"
     lock_one "$dir" 1 || die "$dir couldn't be locked first"
@@ -708,7 +725,7 @@ cmd_remove_lock() {
   local tmp out
   tmp="$RUNTIME/remove-$(path_id "$dir")"
   out="$(dirname -- "$dir")/.$(basename -- "$dir").unlocking"
-  [[ -e $out ]] && die "$out exists; run lockbox doctor"
+  [[ -e $out ]] && die "$out exists; run coffer doctor"
   mkdir -p -- "$tmp"
   err=$(mount_store "$store" "$tmp" 0) || { PW=""; rmdir -- "$tmp"; [[ $err == "wrong password" ]] && die_password "$err"; die "$err"; }
   PW=""
@@ -729,7 +746,7 @@ cmd_remove_lock() {
 
   chmod u+w -- "$dir"
   rm -f -- "$dir/$PLACEHOLDER"
-  rmdir -- "$dir" || die "$dir has unexpected files; run lockbox doctor"
+  rmdir -- "$dir" || die "$dir has unexpected files; run coffer doctor"
   mv -T -- "$out" "$dir"
   chmod "$mode" -- "$dir"
   rm -rf --one-file-system -- "$store"
@@ -791,14 +808,16 @@ cmd_scan() {
   for root in "$@"; do
     while IFS= read -r -d '' conf; do
       store=$(dirname -- "$conf")
-      [[ $(basename -- "$store") == .*.lockbox ]] || continue
-      dir="$(dirname -- "$store")/$(basename -- "$store" .lockbox)"
+      [[ $(basename -- "$store") == .*.coffer ]] || continue
+      # Only stores of our own, not ones another account left around.
+      [[ -O $store && -O $conf ]] || continue
+      dir="$(dirname -- "$store")/$(basename -- "$store" .coffer)"
       dir="$(dirname -- "$dir")/$(basename -- "$dir" | sed 's/^\.//')"
       reg_has "$dir" && continue
       [[ -d $dir ]] || make_locked_shell "$dir"
       reg_add "$dir" "$store" 755 ok
       say "Found $dir"; found=$((found + 1))
-    done < <(find "$(abspath "$root")" -xdev -maxdepth 8 -path '*/.*.lockbox/gocryptfs.conf' -print0 2>/dev/null)
+    done < <(find "$(abspath "$root")" -xdev -maxdepth 8 -path '*/.*.coffer/gocryptfs.conf' -print0 2>/dev/null)
   done
   say "$found new locked folder(s)."
 }
@@ -814,6 +833,9 @@ cmd_doctor() {
     case $state in
       ok)
         [[ -f $store/gocryptfs.conf ]] || { say "✗ $dir: its store $store is missing"; problems=1; }
+        if [[ -d $store && $(stat -c %a -- "$store") != 700 ]]; then
+          say "• $dir: making its store private again"; chmod 700 -- "$store"
+        fi
         if is_mounted "$dir" && ! gocryptfs_pid "$dir" >/dev/null; then
           say "• $dir: dead mount, cleaning up"; fusermount3 -u -z -- "$dir" 2>/dev/null || true; lock_one "$dir" 0 || true
         elif ! is_mounted "$dir" && [[ ! -f $dir/$PLACEHOLDER || $(stat -c %a -- "$dir" 2>/dev/null) != 555 ]]; then
@@ -838,14 +860,14 @@ cmd_doctor() {
         fi
         if [[ -d $dir && ! -d $out ]]; then
           chmod "$(reg_get "$dir" mode)" -- "$dir"
-          [[ -d $store && $store == */.*.lockbox ]] && rm -rf --one-file-system -- "$store"
+          [[ -d $store && $store == */.*.coffer ]] && rm -rf --one-file-system -- "$store"
           reg_del "$dir"
         fi ;;
       *) say "✗ $dir: unknown state '$state'"; problems=1 ;;
     esac
   done < <(reg_dirs)
-  if ! systemctl --user is-active -q omarchy-lockbox.service 2>/dev/null; then
-    say "✗ The watcher isn't running, so nothing locks folders before sleep or on screen lock: run lockbox setup"
+  if ! systemctl --user is-active -q omarchy-coffer.service 2>/dev/null; then
+    say "✗ The watcher isn't running, so nothing locks folders before sleep or on screen lock: run coffer setup"
     problems=1
     if grep -q 'resume=' /proc/cmdline 2>/dev/null; then
       say "! Hibernation is set up: without the watcher, an unlocked folder's key could be written into the hibernation image."
@@ -884,21 +906,21 @@ any_unlocked() {
   return 1
 }
 
-# The watcher (systemd user service omarchy-lockbox.service): one bash
+# The watcher (systemd user service omarchy-coffer.service): one bash
 # process. It holds a sleep delay inhibitor and listens for logind's
 # PrepareForSleep: before every suspend or hibernate it locks every folder,
 # then lets go so the sleep goes ahead, and takes it again on waking. Waiting
-# for that signal times out every LOCKBOX_POLL seconds, which is the clock for
+# for that signal times out every COFFER_POLL seconds, which is the clock for
 # the screen lock: when the screen locks, so do the folders, a folder with a
-# file open getting LOCKBOX_GRACE seconds before it's forced. Nothing is
+# file open getting COFFER_GRACE seconds before it's forced. Nothing is
 # started between ticks while every folder is locked.
 
 INHIBIT_FD="" INHIBIT_PID=""
 inhibit_take() {
   [[ -n $INHIBIT_FD ]] && kill -0 "$INHIBIT_PID" 2>/dev/null && return 0
   inhibit_release
-  local -a inhibitor=(systemd-inhibit --what=sleep --mode=delay --who=Lockbox --why="Lock folders before sleep")
-  [[ -n ${LOCKBOX_NO_INHIBIT:-} ]] && inhibitor=()
+  local -a inhibitor=(systemd-inhibit --what=sleep --mode=delay --who=Coffer --why="Lock folders before sleep")
+  [[ -n ${COFFER_NO_INHIBIT:-} ]] && inhibitor=()
   # The inhibitor lasts as long as cat does: until we close its input.
   exec {INHIBIT_FD}> >(exec "${inhibitor[@]}" cat >/dev/null 2>&1)
   INHIBIT_PID=$!
@@ -910,13 +932,13 @@ inhibit_release() {
 }
 
 cmd_watch() {
-  local poll=${LOCKBOX_POLL:-2}
+  local poll=${COFFER_POLL:-2}
   local line="" chunk rc asleep=0
   # The system bus refuses new-style monitoring to users and dbus-monitor
   # says so; it falls back to a match rule, which gets broadcast signals
   # such as PrepareForSleep (checked on dbus-broker).
-  if [[ -n ${LOCKBOX_EVENTS_CMD:-} ]]; then
-    coproc EVENTS { exec bash -c "$LOCKBOX_EVENTS_CMD"; }
+  if [[ -n ${COFFER_EVENTS_CMD:-} ]]; then
+    coproc EVENTS { exec bash -c "$COFFER_EVENTS_CMD"; }
   else
     coproc EVENTS {
       exec dbus-monitor --system \
@@ -930,7 +952,7 @@ cmd_watch() {
       case $line in
         *"boolean true"*)
           asleep=1
-          LOCKBOX_URGENT=1 LOCKBOX_NO_NOTIFY=1 "$0" lock --all --force >/dev/null 2>&1 || true
+          COFFER_URGENT=1 COFFER_NO_NOTIFY=1 "$0" lock --all --force >/dev/null 2>&1 || true
           inhibit_release ;;
         *"boolean false"*) asleep=0 ;;
       esac
@@ -949,8 +971,8 @@ cmd_watch() {
 
 SCREEN_WAS_LOCKED=0 SCREEN_PENDING=0 SCREEN_SINCE=0 SCREEN_LAST_TRY=0
 screen_tick() {
-  local grace=${LOCKBOX_GRACE:-300} rc
-  local locked_cmd=${LOCKBOX_SCREEN_LOCKED_CMD:-omarchy-hyprland-session-locked}
+  local grace=${COFFER_GRACE:-300} rc
+  local locked_cmd=${COFFER_SCREEN_LOCKED_CMD:-omarchy-hyprland-session-locked}
   if ! any_unlocked; then SCREEN_WAS_LOCKED=0 SCREEN_PENDING=0; return 0; fi
   if ! $locked_cmd >/dev/null 2>&1; then SCREEN_WAS_LOCKED=0 SCREEN_PENDING=0; return 0; fi
   if (( ! SCREEN_WAS_LOCKED )); then
@@ -963,7 +985,7 @@ screen_tick() {
       SCREEN_PENDING=0
     elif (( SECONDS - SCREEN_LAST_TRY >= 30 )); then
       SCREEN_LAST_TRY=$SECONDS
-      rc=0; LOCKBOX_NO_NOTIFY=1 "$0" lock --all >/dev/null 2>&1 || rc=$?
+      rc=0; COFFER_NO_NOTIFY=1 "$0" lock --all >/dev/null 2>&1 || rc=$?
       SCREEN_PENDING=$(( rc == 2 ))
     fi
   fi
@@ -984,13 +1006,13 @@ cmd_gui() {
     remove-lock) method=removeLock ;;
     *) die "gui: unknown action $action" ;;
   esac
-  reqdir="${XDG_RUNTIME_DIR:?}/lockbox/requests"
+  reqdir="${XDG_RUNTIME_DIR:?}/coffer/requests"
   mkdir -p -- "$reqdir"
   find "$reqdir" -type f -mmin +720 -delete 2>/dev/null || true
   file="$reqdir/$(date +%s%N)-$$"
-  reply=$(omarchy-shell jebin2.lockbox "$method" "$dir" "$file" 2>/dev/null) || reply=""
+  reply=$(omarchy-shell jebin2.coffer "$method" "$dir" "$file" 2>/dev/null) || reply=""
   if [[ $reply != ok ]]; then
-    jq -cn --arg e "The Lockbox password box isn't running. Turn it on with: omarchy plugin enable jebin2.lockbox" '{error: $e}'
+    jq -cn --arg e "The Coffer password box isn't running. Turn it on with: omarchy plugin enable jebin2.coffer" '{error: $e}'
     return 1
   fi
   # No time limit: locking a big folder takes as long as it takes. Gone after
@@ -1006,7 +1028,7 @@ cmd_gui() {
   if jq -e '.ok' <<<"$out" >/dev/null 2>&1; then
     case $action in
       unlock) jq -cn --arg p "$dir" '{path: $p}' ;;
-      lock-folder) jq -cn '{notice: "Locked."}' ;;
+      lock-folder) jq -cn --arg d "$dir" --arg q "'" '{notice: ("Locked. Save its recovery key: run  coffer recovery-key " + $q + $d + $q + "  in a terminal.")}' ;;
       remove-lock) jq -cn --arg p "$dir" '{path: $p, notice: "Lock removed."}' ;;
     esac
     return 0
@@ -1026,8 +1048,12 @@ cmd_open() {
     out=$(cmd_gui unlock "$dir") || { notify "$(jq -r '.error // "Could not unlock"' <<<"$out")"; return 1; }
     [[ $out == "{}" ]] && return 0
   fi
+  # A URI with every special character encoded, so a ' in a folder name
+  # can't end the string in the D-Bus argument.
+  local uri
+  uri=$(python3 -Ic 'import sys, urllib.parse; print("file://" + urllib.parse.quote(sys.argv[1]))' "$dir")
   gdbus call --session --dest org.freedesktop.FileManager1 --object-path /org/freedesktop/FileManager1 \
-    --method org.freedesktop.FileManager1.ShowFolders "['file://$dir']" "" >/dev/null 2>&1 || xdg-open "$dir" >/dev/null 2>&1 &
+    --method org.freedesktop.FileManager1.ShowFolders "['$uri']" "" >/dev/null 2>&1 || xdg-open "$dir" >/dev/null 2>&1 &
 }
 
 cmd_setup() {
@@ -1039,58 +1065,58 @@ cmd_setup() {
     (( ok )) || die "gocryptfs didn't install"
   fi
   mkdir -p "$HOME/.local/bin" "$data/folio/plugins" "$data/mime/packages" "$data/applications"
-  ln -sfn "$ROOT/bin/lockbox" "$HOME/.local/bin/lockbox"
-  ln -sfn "$ROOT/folio/lockbox" "$data/folio/plugins/lockbox"
-  ln -sfn "$ROOT/folio/lockbox-folders" "$data/folio/plugins/lockbox-folders"
-  cp -f "$ROOT/desktop/omarchy-lockbox.xml" "$data/mime/packages/omarchy-lockbox.xml"
+  ln -sfn "$ROOT/bin/coffer" "$HOME/.local/bin/coffer"
+  ln -sfn "$ROOT/folio/coffer" "$data/folio/plugins/coffer"
+  ln -sfn "$ROOT/folio/coffer-folders" "$data/folio/plugins/coffer-folders"
+  cp -f "$ROOT/desktop/omarchy-coffer.xml" "$data/mime/packages/omarchy-coffer.xml"
   update-mime-database "$data/mime" >/dev/null 2>&1 || warn "update-mime-database failed"
-  sed "s|@LOCKBOX@|$HOME/.local/bin/lockbox|" "$ROOT/desktop/lockbox-open.desktop" >"$data/applications/lockbox-open.desktop"
-  xdg-mime default lockbox-open.desktop application/x-omarchy-lockbox
+  sed "s|@COFFER@|$HOME/.local/bin/coffer|" "$ROOT/desktop/coffer-open.desktop" >"$data/applications/coffer-open.desktop"
+  xdg-mime default coffer-open.desktop application/x-omarchy-coffer
   update-desktop-database "$data/applications" >/dev/null 2>&1 || true
-  omarchy plugin enable jebin2.lockbox >/dev/null 2>&1 || warn "could not enable the jebin2.lockbox shell plugin"
+  omarchy plugin enable jebin2.coffer >/dev/null 2>&1 || warn "could not enable the jebin2.coffer shell plugin"
   local units=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
   mkdir -p "$units"
-  cp -f "$ROOT/systemd/omarchy-lockbox.service" "$units/omarchy-lockbox.service"
+  cp -f "$ROOT/systemd/omarchy-coffer.service" "$units/omarchy-coffer.service"
   systemctl --user daemon-reload
-  systemctl --user enable --now omarchy-lockbox.service >/dev/null 2>&1 || warn "could not start the watcher (omarchy-lockbox.service)"
-  say "Lockbox is set up. Right-click a folder in Folio and pick Lock Folder (press F5 in an open Folio first)."
+  systemctl --user enable --now omarchy-coffer.service >/dev/null 2>&1 || warn "could not start the watcher (omarchy-coffer.service)"
+  say "Coffer is set up. In Folio, right-click a folder › Coffer › Lock / Unlock (press F5 in an open Folio first)."
 }
 
 cmd_uninstall() {
   find_root
   local data=${XDG_DATA_HOME:-$HOME/.local/share} dir
-  omarchy plugin disable jebin2.lockbox >/dev/null 2>&1 || true
-  systemctl --user disable --now omarchy-lockbox.service >/dev/null 2>&1 || true
-  rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/omarchy-lockbox.service"
+  omarchy plugin disable jebin2.coffer >/dev/null 2>&1 || true
+  systemctl --user disable --now omarchy-coffer.service >/dev/null 2>&1 || true
+  rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/omarchy-coffer.service"
   systemctl --user daemon-reload
-  rm -f "$data/folio/plugins/lockbox" "$data/folio/plugins/lockbox-folders" "$data/mime/packages/omarchy-lockbox.xml" "$data/applications/lockbox-open.desktop"
+  rm -f "$data/folio/plugins/coffer" "$data/folio/plugins/coffer-folders" "$data/mime/packages/omarchy-coffer.xml" "$data/applications/coffer-open.desktop"
   update-mime-database "$data/mime" >/dev/null 2>&1 || true
   update-desktop-database "$data/applications" >/dev/null 2>&1 || true
-  [[ $(readlink "$HOME/.local/bin/lockbox" 2>/dev/null) == "$ROOT/bin/lockbox" ]] && rm -f "$HOME/.local/bin/lockbox"
-  say "Lockbox is uninstalled. Your locked folders and their encrypted stores were NOT touched:"
+  [[ $(readlink "$HOME/.local/bin/coffer" 2>/dev/null) == "$ROOT/bin/coffer" ]] && rm -f "$HOME/.local/bin/coffer"
+  say "Coffer is uninstalled. Your locked folders and their encrypted stores were NOT touched:"
   while IFS= read -r dir; do [[ -n $dir ]] && say "  $dir  (store: $(reg_get "$dir" store))"; done < <(reg_dirs)
   say "To get them back as plain folders, reinstall and use Remove Lock first."
 }
 
 usage() {
   cat <<'EOF'
-lockbox — lock any folder with a password (gocryptfs)
+coffer — lock any folder with a password (gocryptfs)
 
-  lockbox lock-folder DIR [--own-password] [--yes] [--force-path]
+  coffer lock-folder DIR [--own-password] [--yes] [--force-path]
                                  encrypt DIR in place and lock it
-  lockbox unlock DIR | --all     ask for the password and unlock
-  lockbox lock DIR | --all [--force]
+  coffer unlock DIR | --all     ask for the password and unlock
+  coffer lock DIR | --all [--force]
                                  lock again (--force: even with files open)
-  lockbox status [--json]        list locked folders
-  lockbox remove-lock DIR        decrypt DIR back into a plain folder
-  lockbox passwd [DIR]           change the password (all folders using it, or DIR)
-  lockbox recovery-key DIR       show DIR's recovery key
-  lockbox check DIR              check DIR's encrypted store for damage
-  lockbox scan PATH...           find locked folders (after a reinstall)
-  lockbox doctor                 finish or undo interrupted work, find problems
-  lockbox setup | uninstall      install the Folio menu, password box and file type
-  lockbox gui ACTION DIR         ask the password box (unlock, lock-folder, remove-lock)
-  lockbox open PATH              unlock PATH's locked folder and show it in Folio
+  coffer status [--json]        list locked folders
+  coffer remove-lock DIR        decrypt DIR back into a plain folder
+  coffer passwd [DIR]           change the password (all folders using it, or DIR)
+  coffer recovery-key DIR       show DIR's recovery key
+  coffer check DIR              check DIR's encrypted store for damage
+  coffer scan PATH...           find locked folders (after a reinstall)
+  coffer doctor                 finish or undo interrupted work, find problems
+  coffer setup | uninstall      install the Folio menu, password box and file type
+  coffer gui ACTION DIR         ask the password box (unlock, lock-folder, remove-lock)
+  coffer open PATH              unlock PATH's locked folder and show it in Folio
 
   --stdin   read the password from standard input (one line)
 EOF
@@ -1110,7 +1136,7 @@ for a in "$@"; do
     --all) ALL=1 ;;
     --json) JSON=1 ;;
     --folio) JSON=2 ;;
-    --version) echo "lockbox $VERSION"; exit 0 ;;
+    --version) echo "coffer $VERSION"; exit 0 ;;
     -h|--help) usage; exit 0 ;;
     -*) die "unknown option $a" ;;
     *) args+=("$a") ;;

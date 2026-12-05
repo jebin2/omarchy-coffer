@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "id": "jebin2.lockbox",
-  "name": "Lockbox",
+  "id": "jebin2.coffer",
+  "name": "Coffer",
   "version": "0.1.0",
   "author": "jebin2",
   "license": "MIT",
@@ -13,10 +13,10 @@
   "keepLoaded": true,
   "entryPoints": {
     "service": "Service.qml",
-    "barWidget": "LockboxWidget.qml"
+    "barWidget": "CofferWidget.qml"
   },
   "barWidget": {
-    "displayName": "Lockbox",
+    "displayName": "Coffer",
     "description": "Unlock and lock your locked folders; the lock opens while any is unlocked.",
     "category": "Tools",
     "allowMultiple": false,

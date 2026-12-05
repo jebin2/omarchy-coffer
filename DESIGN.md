@@ -1,272 +1,219 @@
-# Omarchy Lockbox: design
+# Coffer: design
 
-Status (2026-12-06): CLI, password card (shell plugin), Folio submenu + sidebar, watcher
-(omarchy-lockbox.service) and setup/uninstall done; `tests/run.sh` 86/86. Next: bar icon.
-v2: **any folder can be locked** (v1 had one fixed `~/Secret`).
-Name: **Lockbox** (decided 2026-12-05), plugin id `jebin2.lockbox`, CLI `lockbox`.
+How Coffer works and why it's built this way. The [README](README.md) covers
+using it.
 
-## 1. Goal
+## Goal
 
-Right-click any folder in Folio and pick **Lock Folder**, or run `lockbox lock-folder DIR`.
-The folder stays where it is, but its contents are now encrypted under a password.
+Lock any existing folder with a password, in place: locked, nobody can read
+it; unlocked, it's an ordinary folder for every app. It locks itself again
+before the laptop sleeps and when the screen locks, and it survives crashes and
+reinstalls without losing files.
 
-- **Locked:** the folder holds only a placeholder, "🔒 Locked: open to unlock". Nobody
-  can read the contents, root included, because no key is in memory.
-- **Unlocked:** it's a normal folder again for Folio, the terminal and every app.
-- It locks itself again on idle, on screen lock and before suspend.
-- It installs on any Omarchy with one command. After a reinstall, `lockbox scan` finds
-  every locked folder again. Nothing has to be copied out first, as long as the
-  folders themselves come back (from a backup, `/mnt/shared` or a USB drive).
+Not a goal: protecting a folder *while it's unlocked* from programs running as
+you. No design on Linux can do that for a folder in use.
 
-Not a goal: protecting a folder's files *while it's unlocked* from programs running as
-you. Nothing on Linux can do that for a folder in use.
+## Threat model
 
-## 2. Threat model
-
-| Threat | Covered? |
+| Threat | Covered |
 |---|---|
-| Someone using your unlocked laptop while the folder is locked | Yes |
-| Someone who knows your login/sudo password | Yes (separate password, root can't decrypt) |
-| A program running as you, folder locked | Yes |
-| Laptop stolen while off | Yes (LUKS full-disk, plus Lockbox) |
-| Laptop stolen while suspended or on the lock screen | Yes, because folders lock before suspend and on screen lock |
-| A program running as you, folder unlocked | **No** (true of any design) |
-| Forgotten password | Only the recovery key saves the data (section 8) |
-| **Plaintext left over from *before* locking** an existing folder | **Partly**, see section 6 |
+| Someone at your logged-in laptop, folder locked | Yes |
+| Another account on the same machine | Yes: stores 700, FUSE mounts are private to you, working files under `$XDG_RUNTIME_DIR` |
+| Root, or someone with your sudo password, folder locked | Yes for the files: no key in memory. They could capture the password at the next unlock |
+| Laptop stolen while off, suspended or on the lock screen | Yes: folders lock before suspend/hibernate and on screen lock |
+| Backups, sync, search indexers | See only encrypted files and the placeholder |
+| Programs running as you, folder unlocked | No (true of any design) |
+| Forgotten password | Only the recovery key gets the files back |
+| Plaintext from before locking (free space, snapshots) | Partly: see "Locking an existing folder" |
 
-## 3. Building blocks
+Rejected alternatives:
+- **Unix users or groups:** root and sudo bypass them, and the file manager
+  runs as you, so it can't be kept out.
+- **fscrypt:** not dependable on btrfs.
+- **cryfs:** heavier, and hides file sizes at a large cost in speed; not worth
+  it here.
 
-- **gocryptfs** (Arch `extra`, 2.7.0): per-file AES-GCM, encrypted file names, FUSE,
-  no root needed. `-idle` gives auto-unmount, `-passwd` changes the password without
-  re-encrypting, `-fsck` checks the store.
-- **fuse3**: already installed.
-- **An Omarchy shell plugin**: bar icon, a panel listing locked folders, and the
-  password box, styled with the theme.
-- **A Folio plugin** (Folio 0.8.4 has a documented plugin interface: right-click
-  actions, a sidebar section, run commands):
-  - "Lock Folder", "Unlock", "Lock Now" and "Remove Lock" in the right-click menu
-  - a **Locked Folders** sidebar section; clicking one unlocks it and opens it
-- **One systemd user service**, the watcher: locks on screen lock and before suspend.
-- **A `lockbox` CLI**: the only thing that touches gocryptfs. Everything else calls it.
+## Building blocks
 
-Not used: separate user/group permissions (root and sudo bypass them), fscrypt (not
-dependable on btrfs), cryfs (heavier, no gain here).
+- **gocryptfs:** per-file AES-GCM with encrypted file names, a FUSE filesystem
+  that needs no root. `-idle` locks an unused folder, `-passwd` changes the
+  password without re-encrypting, `-fsck` checks a store.
+- **`bin/coffer`** (bash): the only thing that runs gocryptfs. Everything else
+  calls it.
+- **Shell plugin** (`Service.qml`, `CofferWidget.qml`): the password card
+  and the bar icon, styled like Omarchy's own polkit prompt.
+- **Folio plugins** (`folio/`): the Coffer submenu on folders and the Locked
+  Folders sidebar section.
+- **The watcher** (`omarchy-coffer.service`): locks before sleep and on screen
+  lock.
 
-## 4. On-disk layout of a locked folder
+## A locked folder on disk
 
 Locking `~/Documents/Taxes` gives:
 
 ```
-~/Documents/Taxes/              the folder you see; a mountpoint
-  Locked - open to unlock.lockbox     placeholder (only visible while locked)
-~/Documents/.Taxes.lockbox/       encrypted store (gocryptfs cipher dir), mode 700
-  gocryptfs.conf                wrapped master key
-  <encrypted files...>
+~/Documents/Taxes/                   the folder you see (555 while locked)
+  Locked - open to unlock.coffer     placeholder, hidden by the mount while unlocked
+~/Documents/.Taxes.coffer/           gocryptfs store, 700
+  gocryptfs.conf                     master key, wrapped with the password (scrypt)
+  <encrypted files>
 ```
 
-- **The store sits next to the folder, as a hidden sibling.** It stays on the same
-  disk, so locking never copies across drives, and it works on `/mnt/shared` and on
-  USB drives. Moving or backing up the parent folder takes both along.
-- **While locked, the folder is read-only (`555`).** A download or a save into it
-  then fails visibly instead of quietly creating *unencrypted* files that the next
-  unlock would hide.
-- **The placeholder file is hidden by the mount while unlocked** (gocryptfs
-  `-nonempty`). Double-clicking it in Folio opens the unlock box through its own file
-  type, `application/x-omarchy-lockbox`, with `lockbox` as the handler. `ls` in a terminal
-  shows its name, which says what to do.
-  - To verify while building: `-nonempty` together with the `555` → `700` chmod
-    dance, and whether Folio notices the mount appear without needing F5.
+- **The store is a hidden sibling.** It stays on the same disk, so locking
+  never copies across drives, and moving or backing up the parent takes both.
+- **Read-only while locked.** A save into a locked folder fails visibly instead
+  of creating an unencrypted file that the next unlock would hide.
+- **The placeholder** has its own file type, `application/x-omarchy-coffer`,
+  handled by `coffer open`, so opening it from any file manager asks for the
+  password.
+- **Registry** `~/.config/omarchy-coffer/coffers.json` (600): folder ↔ store,
+  the folder's original mode, and the state of any conversion. It's a cache:
+  `coffer scan` rebuilds it from the `.*.coffer` stores it finds (only stores
+  you own).
 
-**Registry** `~/.config/omarchy-lockbox/lockboxes.json`: folder path ↔ store path, plus
-per-folder settings. It's only a cache. `lockbox scan PATH…` rebuilds it by finding
-`.*.lockbox` folders that contain a `gocryptfs.conf`, so a reinstall or a moved folder
-never loses track.
+## Which folders can be locked
 
-**Settings** `~/.config/omarchy-lockbox/config` (defaults; each folder can override them):
-```
-idle=10m              # 0 = never
-lock_on_screenlock=yes
-lock_on_suspend=yes
-force=yes             # lock even if files are open (section 7)
-```
+`coffer lock-folder` refuses, with the reason, when the folder is:
+- your home folder, a system folder, or one containing either
+- inside a locked folder, or containing one (no nesting)
+- in an app folder that must be readable at login (`~/.config`, `~/.local`,
+  `~/.cache`, `~/.ssh`, `~/.gnupg`, …); `--force-path` overrides
+- not yours, a symlink, a mountpoint, on a FUSE filesystem, or a btrfs
+  subvolume root
+- in a parent folder other accounts can write to (unless it's sticky): they
+  could swap the store or the original while the conversion runs
+- holding device files or sockets, or a file some program has open
 
-## 5. Which folders can be locked
+It asks for confirmation on folders apps save into by themselves
+(`~/Downloads`, `~/Desktop`, screenshots, Dropbox), since those saves fail while
+locked.
 
-`lockbox lock-folder` refuses, with the reason, when the folder is:
-- `~` itself, or anything that *contains* home, a system folder or another locked
-  folder
-- inside another locked folder (no nesting in v1)
-- a dot-config/data/cache folder (`~/.config`, `~/.local`, `~/.cache`, `~/.ssh`,
-  `~/.gnupg`…): apps and the session need these readable at login. Override with
-  `--force-path`.
-- not owned by you, on a read-only filesystem, or a mountpoint already
-- a btrfs subvolume (gocryptfs works on top of one, but the path checks get messy;
-  revisit later)
-- in use: any process has its working folder or an open file in it (`fuser`), since
-  locking would break it
+## Locking an existing folder
 
-It **warns** (and needs `--yes`) for folders apps write to on their own (`~/Downloads`,
-`~/Desktop`, `~/Pictures/Screenshots`, Dropbox, synced folders), because those writes
-will fail while the folder is locked.
+The risky part, so the original is deleted only after a verified copy, and
+every step is recorded in the registry:
 
-## 6. Locking an existing folder (conversion), safely
+1. Checks; free space must cover the folder plus 10%.
+2. Password (shared or its own), create the store: `state=creating`.
+3. Mount the store on a temporary point in `$XDG_RUNTIME_DIR`, copy in with
+   `rsync -aHX`, then compare both ways by checksum and metadata.
+4. Make the store 700 (rsync copied the original's mode onto it): `state=copied`.
+5. Move the original aside to `.Taxes.plain-old`, create the locked folder
+   with its placeholder: `state=swapped`.
+6. Delete the original: `state=ok`.
 
-This is the risky part, so originals are deleted only once a copy is verified, and
-each step is recorded so a crash can be resumed or rolled back.
+Interrupted before step 5, `coffer doctor` rolls back (the original never
+moved); after it, doctor finishes. Remove Lock is the same in reverse: copy
+out, verify, swap, delete the store.
 
-1. Checks (section 5). Free space must be at least the folder's size plus 10%.
-2. Ask for a password (twice), then create the store `.<name>.lockbox` and record
-   `state=creating` in the registry.
-3. Mount the store at a temporary point under `$XDG_RUNTIME_DIR` (RAM, private to you).
-4. Copy everything in (`rsync -aHAX`: permissions, links, xattrs), then **verify**
-   with a file-by-file checksum comparison.
-5. Rename the original folder to `.<name>.plain-old`, create the empty mountpoint and
-   placeholder, and move the mount there. Record `state=locked-pending-cleanup`.
-6. Delete `.<name>.plain-old`. Record `state=ok`.
+**Old plaintext.** Deleting doesn't overwrite: on an SSD the old blocks can
+stay in free space until TRIM reuses them, and an earlier btrfs snapshot keeps
+the old files. `coffer doctor` warns when snapper covers more than the root
+filesystem. With full-disk encryption this only matters on the running
+machine. For very sensitive files: lock an empty folder, then move them in.
 
-`lockbox doctor` finds any lockbox not in `state=ok` and offers to resume or roll back.
-Until step 6, the original files are always intact somewhere.
+## Passwords and keys
 
-**Honest caveat about old plaintext.** Deleting on btrfs + SSD doesn't overwrite:
-- old blocks can stay in free space until TRIM reclaims them
-- they can survive in btrfs snapshots
+- **One shared password by default.** Each folder is still its own store with
+  its own key; "shared" only means the password opens it. `--own-password`
+  gives a folder a different one. `coffer passwd` re-wraps every store the old
+  password opens (`gocryptfs -passwd`, no re-encryption).
+- **The password only travels over stdin**, from the terminal or the password
+  card, straight to gocryptfs: never in argv, the environment, a file or a log.
+  Checking a password mounts nothing (`gocryptfs-xray -dumpmasterkey`).
+  `ulimit -c 0`, and the service has `LimitCORE=0`.
+- **Recovery key:** gocryptfs's master key, shown once when locking in a
+  terminal and any time with `coffer recovery-key` (needs the password).
 
-Your disk is LUKS-encrypted, so this matters only to someone with root on the
-*running* machine who reads raw free space. Also:
-- Snapper here only snapshots `root`, not `@home`, so home isn't snapshotted
-  (verified 2026-12-05). `lockbox doctor` checks for snapshots covering the folder and
-  warns.
-- For truly sensitive files: lock an **empty** folder first, then put the files in.
-  The README says so, and the "Lock Folder" dialog says it in one line.
+## Unlocking
 
-**Remove Lock** (decrypt back to a plain folder) is the same procedure in reverse:
-copy out, verify, swap, delete the store.
+`fusermount3` refuses a read-only mountpoint. Unlock opens a handle on the
+folder, makes it writable, mounts, then makes the folder *underneath* the mount
+read-only again through `/proc/self/fd/N`. An idle unmount by gocryptfs itself
+then leaves it sealed. gocryptfs is started without the command's lock (fd 9)
+and the folder handle (fd 8), or later commands would hang behind it.
 
-## 7. Unlocking and locking
+A shell that was inside the folder before it unlocked still sees the locked
+folder underneath; `coffer unlock` notices and prints the `cd` to run.
 
-**Passwords.** Each folder is its own store with its own key. The open choice (section
-12) is *one password shared by all locked folders* or *a password per folder*.
-- Either way, the password goes to gocryptfs over **stdin** only: never in argv (`ps`),
-  the environment, a file or a log. The service has `LimitCORE=0` and the scripts
-  never trace.
-- GUI password box: the Omarchy plugin's panel, opened by the placeholder, the
-  Folio menu, the sidebar or the bar.
-- Terminal: `lockbox unlock DIR` prompts on the tty. A bash `cd` hook offers to unlock
-  when you `cd` into a locked folder.
+## Locking
 
-**Lock triggers**
-1. **Manual**: Folio's "Lock Now", the bar panel, `lockbox lock DIR`, `lockbox lock --all`,
-   or a keybind for lock-all (proposed `Super+Alt+V`).
-2. **Idle**: gocryptfs `-idle`, per folder. It unmounts only when nothing is open,
-   so it's always safe.
-3. **Screen lock**: Omarchy's lock is the shell's `lock` plugin and **fires no hook or
-   D-Bus signal** (checked). The watcher polls `omarchy-hyprland-session-locked` every
-   2 s. To verify while building: whether a plugin `Service.qml` can see the shell's
-   lock state directly, so polling can go.
-4. **Suspend**: the watcher holds a logind *delay* inhibitor (as Omarchy's
-   `omarchy-sleep-lock.service` does), locks everything on `PrepareForSleep(true)`, and
-   only then releases it.
-
-**Busy files** (an app still has a file open in the folder):
-- **Lazy unmount (`-z`) is never used.** It keeps the key in memory until the last
-  file closes, which only *looks* locked.
-- `force=yes`: stop that folder's gocryptfs process. The key is gone immediately.
-  Apps holding open files get I/O errors, and their unsaved edits may not save.
-- `force=no`: stay unlocked and notify, naming the apps (`fuser -m`).
-- A manual lock always asks first.
-
-**After every lock** the folder is cleaned up (section 9), set back to `555`, and the
-placeholder reappears.
-
-## 8. Recovery and portability
-
-- Locking a folder shows its gocryptfs **master key** once, with a "Copy" button and a
-  plain warning: without the password *or* this key, the files can't be recovered. The
-  key can be shown again later (`lockbox recovery-key DIR`, which needs the password).
-- **Backups** see only encrypted files plus the placeholder. Back up the hidden
-  `.<name>.lockbox` alongside the folder; most tools copy dot-folders by default.
-- **Reinstall on another Omarchy:**
-  ```
-  omarchy plugin add https://github.com/jebin2/omarchy-lockbox.git --enable
-  lockbox setup            # gocryptfs (asks sudo once), CLI link, watcher, Folio plugin, file type
-  lockbox scan ~ /mnt/shared
-  ```
-- **Uninstall** removes the plugins, service, link, keybind and file type. It **never
-  touches a store**: it lists the locked folders and tells you to "Remove Lock" on any
-  you want back as plain folders first.
-
-## 9. Where decrypted information can leak (and what we do)
-
-FUSE never writes plaintext to disk. Other programs can leave traces:
-
-| Trace | Mitigation |
+| Trigger | How |
 |---|---|
-| Thumbnails (`~/.cache/thumbnails`, plus Folio's own cache if it has one; to verify) | Before each lock, delete thumbnails for every file in the folder (thumbnail names are md5 of the file URI) |
-| Recent files (`recently-used.xbel`) | Remove entries under the folder on lock |
-| Editor swap/undo/backups (nvim) | README, plus an optional nvim autocmd that turns off swap/undo under locked folders |
-| Shell history, clipboard history | Documented only |
-| Swap / hibernate | Omarchy uses zram (RAM only). `lockbox doctor` warns if hibernation to disk is set up |
-| Search/backup tools scanning `~` | They see only the placeholder and encrypted files while locked |
+| Manual | `coffer lock`, the bar, Folio |
+| Idle | gocryptfs `-idle` (10 min by default); never with a file open |
+| Screen lock | The watcher checks `omarchy-hyprland-session-locked` every 2 s while a folder is unlocked: clean lock; with files open, retry every 30 s and force after 5 min |
+| Suspend/hibernate | The watcher holds a logind delay inhibitor, locks everything with force on `PrepareForSleep(true)`, then lets go |
+| Logout | The service's `ExecStop` |
 
-## 10. Phase 2 (optional, later)
+- **Only open files block a lock.** Programs that merely stand in the folder (a
+  terminal, a file manager showing it) are left on the locked view.
+- **Force** sends gocryptfs SIGTERM: it unmounts even with files open, and the
+  key is gone with the process. A lazy unmount is only used afterwards, to drop
+  a dead mount entry; on its own it would keep the key in memory until the last
+  file closed.
+- **Before every lock**, thumbnails of the folder's files (md5 of the file URI)
+  and its entries in `recently-used.xbel` are removed.
 
-The placeholder file + `cd` hook give "prompt on open" for most cases with no extra
-filesystem. If opening the folder itself must prompt (not just the placeholder), a
-pass-through **gatekeeper FUSE layer** per folder could do it: listing a locked folder
-opens the password box. That means more code, a second FUSE hop, and background
-scanners triggering prompts. Decide after phase 1 has been in use.
+## The watcher
 
-## 11. Test plan (headless, no workspace switching)
+One bash process, about 3 MB:
 
-All tests run on throwaway folders in a temporary directory, with a test password:
-- lock an empty folder, and a folder with files, links, odd names (spaces, `#`,
-  unicode, long), permissions and xattrs → unlock → identical (checksums, metadata)
-- kill the conversion at each step → `lockbox doctor` resumes or rolls back with no loss
-- refusals: home, `~/.config`, nested, in-use, not-owned, too little space
-- wrong password → clear error, nothing mounted, folder stays `555` with placeholder
-- write into a locked folder fails; placeholder hidden while unlocked
-- idle: fires; doesn't fire with a file open
-- force lock with an open file → that gocryptfs process is gone (key gone); `force=no` → notification
-- suspend path via the watcher's handler directly; screen lock via a faked
-  `omarchy-hyprland-session-locked`
-- password never in `ps`, `/proc/*/environ` or the journal
-- thumbnail/recent cleanup removes only entries under the folder
-- Remove Lock round-trip; `scan` after deleting the registry; uninstall keeps stores
-- Folio plugin commands run by hand (`FOLIO_PLUGIN_DIR=… ./cmd | jq`);
-  `omarchy plugin validate` and `omarchy agent look plugin` for the panel
+- `dbus-monitor` on the system bus for logind's `PrepareForSleep`. The bus
+  refuses users new-style monitoring, so it falls back to a match rule, which
+  still receives broadcast signals (checked on dbus-broker).
+- The sleep inhibitor is `systemd-inhibit` around a `cat` reading a pipe the
+  watcher holds open: closing the pipe releases it. It's released right after
+  locking for sleep, taken again on waking, and retaken if it ever dies.
+- Waiting for the next signal times out every 2 s, which is also the clock
+  for the screen-lock check. While every folder is locked, a tick starts no
+  process: the mount table is read by bash itself.
 
-## 12. Learned while building the CLI (2026-12-05)
+## The password card
 
-- fusermount3 refuses a read-only mountpoint. Unlock opens a handle to the folder,
-  makes it writable, mounts, then makes the folder *underneath* read-only again
-  through `/proc/self/fd/N`. So an idle unmount by gocryptfs itself leaves it sealed.
-- The background gocryptfs inherits open handles. It must not inherit the command
-  lock (fd 9) or the folder handle (fd 8), or later commands hang.
-- SIGTERM to gocryptfs unmounts even with files open, and the process (and key) are
-  gone at once. Lazy unmount is used only afterwards, to drop a dead mount entry.
-- The shared password needs no flag: a password "belongs" to whichever stores it
-  opens (checked with `gocryptfs-xray -dumpmasterkey`, which mounts nothing).
-- ACLs aren't carried over (gocryptfs needs `-acl` for them). Revisit if ever needed.
-- Inside a mount, a folder shows the store's mode (700), not its original mode. The
-  original is restored by Remove Lock.
+`Service.qml` registers the IPC target `jebin2.coffer` (`unlock`, `lockFolder`,
+`removeLock`). `coffer gui` and the placeholder call it with the folder and a
+result file:
 
-## 13. Decisions (accepted 2026-12-05)
+- The card runs `coffer --stdin ACTION DIR` with an argument list, not a
+  shell, and writes the password to its stdin.
+- Exit 3 means a wrong password: the card shakes and asks again.
+- For long work (locking a big folder), coffer prints a line once the password
+  is accepted, and the card closes while the work goes on with progress
+  notifications.
+- The outcome is written as JSON to the result file, which must be inside
+  `$XDG_RUNTIME_DIR/coffer/requests/` with a plain file name; any other path
+  from IPC is refused.
+- All displayed text is plain text, never rich text.
 
-1. **Passwords:** one shared password for all locked folders by default; any folder
-   can be given its own (`lockbox lock-folder --own-password`). Each folder is still a
-   separate store with its own key; changing the shared password re-wraps every store
-   that uses it (`gocryptfs -passwd`, no re-encryption).
-2. **Busy files:**
-   - **Suspend:** force, always. A closed lid is the stolen-laptop case.
-   - **Screen lock:** first a clean lock. If files are busy, notify; if the screen is
-     still locked **5 min later**, force. A quick coffee break doesn't kill an
-     editor, but a laptop left locked doesn't keep keys in memory for long.
-   - **Manual:** asks.
-3. **Idle:** 10 min with no activity in that folder.
-4. **Name: Lockbox.** "Vault" clashes with 1Password and HashiCorp. It's one plain
-   word like Perch and Folio, and says what it does. CLI `lockbox`, plugin id
-   `jebin2.lockbox`, repo `jebin2/omarchy-lockbox`, store `.<name>.lockbox`.
-5. **Public repo**, like the other plugins: nothing in it is private, and security
-   code benefits from being readable. Submit to the marketplace only after about a
-   week of own daily use.
-6. **Phase 2 gatekeeper: later**, only if the placeholder + `cd` hook prove not enough.
+## Performance
+
+- `coffer status`, which Folio polls every 5 s: one registry read and one
+  mount-table read for any number of folders (~50 ms with 20 folders).
+  `status --folio` builds Folio's whole answer in the same jq.
+- The bar icon reads the registry and `/proc/self/mounts` itself, every 3 s
+  while any folder is registered; it starts no processes.
+- Locking reports progress only when the percentage changes (rsync prints a
+  line per file).
+- An unlocked folder's gocryptfs uses about 20–35 MB. Go memory limits trade
+  that for 3–8× slower reads and writes, so none is set; the memory goes when
+  the folder locks.
+
+## Tests
+
+`tests/run.sh` runs everything in a sandbox: a temporary HOME, its own
+registry and runtime folder, a fake screen-lock command, and a file standing in
+for logind's signals. It covers locking (odd names, links, hard links,
+xattrs, FIFOs, permissions), the refusals, wrong passwords, busy files, idle
+locking, the screen-lock and sleep paths, progress, crashes at each
+conversion step, scan, Remove Lock, and that the password never appears in a
+process's arguments or environment.
+
+## Ideas for later
+
+- Folio showing Lock, Unlock and Remove Lock only where each fits, once Folio
+  lets plugins say which items fit which paths
+  ([omacom/folio#402](https://github.com/omacom/folio/issues/402)).
+- Translations of the bar, the card and the Folio menu.
+- A layer that asks for the password when a locked folder itself is opened,
+  not only its placeholder.

@@ -1,9 +1,9 @@
 {
   "folio": 1,
-  "requires": ["lockbox", "jq"],
+  "requires": ["coffer", "jq"],
   "poll": { "command": ["./entries"], "every": 86400 },
   "actions": [
-    { "id": "lockbox", "label": "Lockbox", "to": "items", "types": ["inode/directory"], "single": true,
+    { "id": "coffer", "label": "Coffer", "to": "items", "types": ["inode/directory"], "single": true,
       "command": ["./run"], "busy": "%1…" }
   ]
 }

@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
-  <mime-type type="application/x-omarchy-lockbox">
-    <comment>Locked folder (Lockbox)</comment>
+  <mime-type type="application/x-omarchy-coffer">
+    <comment>Locked folder (Coffer)</comment>
     <icon name="folder-locked"/>
-    <glob pattern="*.lockbox"/>
+    <glob pattern="*.coffer"/>
   </mime-type>
 </mime-info>

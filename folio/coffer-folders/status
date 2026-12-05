@@ -1,0 +1,3 @@
+#!/bin/bash
+# Folio poll (every 5 s): Coffer builds the whole answer itself.
+coffer status --folio 2>/dev/null || echo '{}'

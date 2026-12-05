@@ -1,23 +1,23 @@
 {
   "heading.unlock": "Unlock %1",
-  "heading.lock": "Lock %1 with your Lockbox password",
-  "heading.choose": "Choose a Lockbox password for %1",
+  "heading.lock": "Lock %1 with your Coffer password",
+  "heading.choose": "Choose a Coffer password for %1",
   "heading.repeat": "Type the password again",
   "heading.remove": "Remove the lock from %1",
   "field.password": "Password",
   "field.checking": "Checking…",
   "error.wrong": "Wrong password",
-  "error.notShared": "Not your Lockbox password",
+  "error.notShared": "Not your Coffer password",
   "error.mismatch": "Didn't match, try again",
   "error.failed": "Something went wrong",
   "cancel": "Cancel",
-  "tooltip.none": "Lockbox: no locked folders",
-  "tooltip.allLocked": "Lockbox: all folders locked",
+  "tooltip.none": "Coffer: no locked folders",
+  "tooltip.allLocked": "Coffer: all folders locked",
   "tooltip.unlocked": {
-    "one": "Lockbox: %1 folder unlocked",
-    "other": "Lockbox: %1 folders unlocked"
+    "one": "Coffer: %1 folder unlocked",
+    "other": "Coffer: %1 folders unlocked"
   },
-  "menu.none": "No locked folders yet. In Folio, right-click a folder › Lockbox › Lock / Unlock.",
+  "menu.none": "No locked folders yet. In Folio, right-click a folder › Coffer › Lock / Unlock.",
   "menu.unlock": "Unlock %1",
   "menu.lock": "Lock %1",
   "menu.lockAll": "Lock All"
