@@ -441,6 +441,17 @@ cmd_unlock() {
   msg=$(unlock_one "$dir") || { PW=""; die "$dir: $msg"; }
   PW=""
   say "Unlocked $dir"
+  stale_shell_hint "$dir"
+}
+
+# A shell that was inside DIR before it was unlocked stays on the locked
+# folder underneath the mount: it sees only the placeholder. Say how to move.
+stale_shell_hint() {
+  local dir=$1 cwd
+  cwd=$(readlink "/proc/$PPID/cwd" 2>/dev/null) || return 0
+  [[ $cwd == "$dir" || $cwd == "$dir"/* ]] || return 0
+  [[ $(stat -L -c %d "/proc/$PPID/cwd" 2>/dev/null) == "$(stat -c %d -- "$dir")" ]] && return 0
+  say "Your terminal is still on the locked view. To see the files, run:  cd '$cwd'"
 }
 
 lock_one() { # lock_one DIR FORCE -> 0 locked, 2 busy

@@ -78,7 +78,10 @@ refute "not mounted after a wrong password" mounted "$D"
 check "still 555 after a wrong password" test "$(mode "$D")" = 555
 
 echo "== unlock"
+check "unlock from inside the folder says to cd" bash -c "cd '$D' && printf '%s\n' '$P1' | '$LB' --stdin unlock '$D' | grep -q \"run:  cd '$D'\""
+lb lock "$D" >/dev/null
 check "unlock" lbpw "$P1" unlock "$D"
+refute "  no cd hint from outside" bash -c "printf '%s\n' '$P1' | '$LB' --stdin unlock '$D' | grep -q 'cd '"
 check "mounted" mounted "$D"
 after=$(snapshot "$D")
 check "content and metadata identical" test "$before" = "$after"
