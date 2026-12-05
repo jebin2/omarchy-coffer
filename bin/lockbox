@@ -1,0 +1,715 @@
+#!/bin/bash
+# Lockbox: lock any folder with a password (gocryptfs). See DESIGN.md.
+#
+# A locked folder DIR keeps its place. Its files live encrypted in the hidden
+# sibling .DIR.lockbox; while locked, DIR is read-only and holds only a
+# placeholder file; unlocking mounts the decrypted view over DIR.
+#
+# Passwords only ever travel over stdin to gocryptfs: never argv, environment,
+# files or logs.
+
+set -euo pipefail
+shopt -s nullglob
+
+VERSION=0.1.0
+PLACEHOLDER="Locked - open to unlock.lockbox"
+CONFIG_DIR=${LOCKBOX_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/omarchy-lockbox}
+REGISTRY=$CONFIG_DIR/lockboxes.json
+CONFIG=$CONFIG_DIR/config
+RUNTIME=${LOCKBOX_RUNTIME:-${XDG_RUNTIME_DIR:-/tmp/lockbox-$EUID}/lockbox}
+THUMBS=${LOCKBOX_THUMBNAILS:-${XDG_CACHE_HOME:-$HOME/.cache}/thumbnails}
+RECENT=${LOCKBOX_RECENT:-${XDG_DATA_HOME:-$HOME/.local/share}/recently-used.xbel}
+
+# Never leave a core dump that could hold a password.
+ulimit -c 0
+
+PW=""
+trap 'PW=""' EXIT
+
+# ---------------------------------------------------------------- output
+
+die() { echo "lockbox: $*" >&2; exit 1; }
+say() { echo "$*"; }
+warn() { echo "lockbox: $*" >&2; }
+interactive() { [[ -t 0 && -t 2 ]]; }
+
+notify() {
+  [[ -n ${LOCKBOX_NO_NOTIFY:-} ]] && return 0
+  notify-send -a Lockbox -i folder-locked "Lockbox" "$1" 2>/dev/null || true
+}
+
+confirm() {
+  local prompt=$1
+  (( ASSUME_YES )) && return 0
+  interactive || die "$prompt Refusing without --yes."
+  local answer
+  read -r -p "$prompt [y/N] " answer </dev/tty
+  [[ $answer == [yY]* ]]
+}
+
+# Tests only: stop at a named step, as a crash would.
+fail_point() { [[ ${LOCKBOX_TEST_FAIL_AT:-} == "$1" ]] && exit 99 || true; }
+
+# ---------------------------------------------------------------- config
+
+setting() { # setting KEY DEFAULT
+  local value=""
+  [[ -f $CONFIG ]] && value=$(sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\([^#[:space:]]*\).*/\1/p" "$CONFIG" | tail -1)
+  echo "${value:-$2}"
+}
+
+# ---------------------------------------------------------------- registry
+# {"version":1,"lockboxes":{"/abs/dir":{"store":..,"mode":"755","state":"ok"}}}
+
+reg_init() {
+  mkdir -p -m 700 "$CONFIG_DIR" "$RUNTIME"
+  [[ -f $REGISTRY ]] || echo '{"version":1,"lockboxes":{}}' >"$REGISTRY"
+}
+
+reg_get() { # reg_get DIR KEY
+  jq -r --arg d "$1" --arg k "$2" '.lockboxes[$d][$k] // empty' "$REGISTRY"
+}
+
+reg_has() { jq -e --arg d "$1" '.lockboxes | has($d)' "$REGISTRY" >/dev/null; }
+
+reg_write() { # reg_write JQ-FILTER ARGS...
+  local filter=$1; shift
+  local tmp
+  tmp=$(mktemp "$REGISTRY.XXXXXX")
+  jq "$@" "$filter" "$REGISTRY" >"$tmp" && mv -f "$tmp" "$REGISTRY"
+}
+
+reg_set() { reg_write '.lockboxes[$d][$k] = $v' --arg d "$1" --arg k "$2" --arg v "$3"; }
+reg_add() { reg_write '.lockboxes[$d] = {store: $s, mode: $m, state: $st}' --arg d "$1" --arg s "$2" --arg m "$3" --arg st "$4"; }
+reg_del() { reg_write 'del(.lockboxes[$d])' --arg d "$1"; }
+reg_dirs() { jq -r '.lockboxes | keys[]' "$REGISTRY"; }
+
+# One operation at a time, across every lockbox command.
+take_lock() {
+  exec 9>"$RUNTIME/.lock"
+  flock -w 60 9 || die "another lockbox command is still running"
+}
+
+# ---------------------------------------------------------------- paths
+
+abspath() { realpath -m -- "$1"; }
+store_for() { echo "$(dirname -- "$1")/.$(basename -- "$1").lockbox"; }
+
+registered_dir() { # resolve DIR argument to a registered lockbox
+  local dir
+  dir=$(abspath "$1")
+  reg_has "$dir" || die "not a locked folder: $dir"
+  echo "$dir"
+}
+
+is_mounted() { findmnt -rn --mountpoint "$1" >/dev/null 2>&1; }
+
+# Processes of ours with their working folder, root or an open file under DIR.
+users_of() { # prints "name(pid)" lines
+  local dir=$1 p link name
+  for p in /proc/[0-9]*; do
+    [[ -O $p ]] || continue
+    [[ ${p#/proc/} == "$$" || ${p#/proc/} == "$BASHPID" ]] && continue
+    for link in "$p/cwd" "$p/root" "$p"/fd/*; do
+      link=$(readlink -- "$link" 2>/dev/null) || continue
+      if [[ $link == "$dir" || $link == "$dir"/* ]]; then
+        name=$(cat "$p/comm" 2>/dev/null) || name=?
+        [[ $name == gocryptfs ]] && break
+        echo "$name(${p#/proc/})"
+        break
+      fi
+    done
+  done | sort -u
+}
+
+gocryptfs_pid() { # the gocryptfs process serving mountpoint DIR
+  local dir=$1 pid
+  local -a args
+  for pid in $(pgrep -u "$EUID" -x gocryptfs || true); do
+    mapfile -d '' -t args <"/proc/$pid/cmdline" 2>/dev/null || continue
+    [[ ${#args[@]} -gt 0 && ${args[-1]} == "$dir" ]] && { echo "$pid"; return 0; }
+  done
+  return 1
+}
+
+# ---------------------------------------------------------------- passwords
+
+read_password() { # read_password PROMPT [confirm]
+  PW=""
+  if (( USE_STDIN )) || ! interactive; then
+    IFS= read -r PW || true
+  else
+    IFS= read -r -s -p "$1: " PW </dev/tty; echo >&2
+    if [[ ${2:-} == confirm ]]; then
+      local again
+      IFS= read -r -s -p "Again: " again </dev/tty; echo >&2
+      [[ $PW == "$again" ]] || { PW=""; die "the passwords don't match"; }
+    fi
+  fi
+  [[ -n $PW ]] || die "no password given"
+}
+
+password_opens() { # password_opens STORE  (uses $PW, mounts nothing)
+  printf '%s\n' "$PW" | gocryptfs-xray -dumpmasterkey "$1/gocryptfs.conf" >/dev/null 2>&1
+}
+
+# ---------------------------------------------------------------- mount / unmount
+
+mount_store() { # mount_store STORE MOUNTPOINT IDLE
+  local -a opts=(-q -nonempty)
+  [[ $3 != 0 ]] && opts+=(-idle "$3")
+  printf '%s\n' "$PW" | gocryptfs "${opts[@]}" -- "$1" "$2" >/dev/null 2>"$RUNTIME/.mount-err" 8<&- 9>&- || {
+    local rc=$?
+    if (( rc == 12 )); then
+      echo "wrong password"
+    else
+      tail -1 "$RUNTIME/.mount-err"
+    fi
+    rm -f "$RUNTIME/.mount-err"
+    return 1
+  }
+  rm -f "$RUNTIME/.mount-err"
+}
+
+# Unmount DIR. Returns 0 locked, 2 busy (left mounted). With force, a busy
+# mount's gocryptfs is stopped, which takes the key out of memory at once.
+# A lazy unmount is only ever used once that process is gone.
+unmount_dir() { # unmount_dir DIR FORCE(0/1)
+  local dir=$1 force=$2 pid i
+  is_mounted "$dir" || return 0
+  fusermount3 -u -- "$dir" 2>/dev/null && return 0
+  (( force )) || return 2
+  pid=$(gocryptfs_pid "$dir") || pid=""
+  if [[ -n $pid ]]; then
+    kill -TERM "$pid" 2>/dev/null || true
+    for i in $(seq 30); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+    kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
+    for i in $(seq 20); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+  fi
+  if is_mounted "$dir"; then
+    # The server is gone (key with it); this only drops the dead mount entry.
+    gocryptfs_pid "$dir" >/dev/null && return 2
+    fusermount3 -u -z -- "$dir" 2>/dev/null || true
+  fi
+  ! is_mounted "$dir" || return 2
+}
+
+# ---------------------------------------------------------------- traces
+
+# Remove thumbnails of files under DIR and recent-files entries for them.
+# Runs while DIR is still unlocked, since it needs the file names.
+clean_traces() {
+  python3 -I - "$1" "$THUMBS" "$RECENT" <<'PY' || warn "could not clean thumbnails/recent files"
+import hashlib, os, re, sys, urllib.parse
+root, thumbs, recent = sys.argv[1:4]
+# GLib's g_filename_to_uri: unreserved + reserved-allowed-in-path stay as is.
+SAFE = "/!$&'()*+,;=:@-._~"
+def uri(p):
+    return "file://" + urllib.parse.quote(p, safe=SAFE)
+paths = [root]
+for d, dirs, files in os.walk(root):
+    for n in dirs + files:
+        paths.append(os.path.join(d, n))
+if os.path.isdir(thumbs):
+    flavours = [os.path.join(thumbs, f) for f in os.listdir(thumbs)]
+    flavours += [os.path.join(thumbs, "fail", f) for f in os.listdir(os.path.join(thumbs, "fail"))] if os.path.isdir(os.path.join(thumbs, "fail")) else []
+    for p in paths:
+        h = hashlib.md5(uri(p).encode()).hexdigest() + ".png"
+        for f in flavours:
+            try: os.remove(os.path.join(f, h))
+            except OSError: pass
+if os.path.isfile(recent):
+    text = open(recent, encoding="utf-8").read()
+    prefix = re.escape(uri(root))
+    pattern = re.compile(r'\s*<bookmark href="' + prefix + r'(?:/[^"]*)?"[^>]*?(?:/>|>.*?</bookmark>)', re.S)
+    new = pattern.sub("", text)
+    if new != text:
+        tmp = recent + ".lockbox-tmp"
+        with open(tmp, "w", encoding="utf-8") as fh: fh.write(new)
+        os.replace(tmp, recent)
+PY
+}
+
+# ---------------------------------------------------------------- locked state
+
+placeholder_text() {
+  cat <<EOF
+This folder is locked by Lockbox. Its files are encrypted.
+
+Open this file, use "Unlock" in Folio, or run:
+  lockbox unlock '$1'
+EOF
+}
+
+make_locked_shell() { # DIR MODE: empty read-only folder with the placeholder
+  local dir=$1
+  mkdir -p -- "$dir"
+  chmod 700 -- "$dir"
+  placeholder_text "$dir" >"$dir/$PLACEHOLDER"
+  chmod 444 -- "$dir/$PLACEHOLDER"
+  chmod 555 -- "$dir"
+}
+
+# ---------------------------------------------------------------- checks
+
+refuse_path() { # why DIR can't be locked, or nothing
+  local dir=$1 home sys
+  home=$(abspath "$HOME")
+  [[ -d $dir && ! -L $dir ]] || { echo "not a folder"; return; }
+  [[ $dir == "$home" ]] && { echo "that is your home folder"; return; }
+  [[ $home == "$dir"/* ]] && { echo "it contains your home folder"; return; }
+  for sys in /bin /boot /dev /etc /lib /lib64 /opt /proc /root /run /sbin /srv /sys /tmp /usr /var; do
+    [[ $dir == "$sys" || $dir == "$sys"/* ]] && [[ ${LOCKBOX_ALLOW_SYSTEM:-} != 1 ]] && { echo "it is a system folder"; return; }
+  done
+  [[ -O $dir ]] || { echo "it isn't yours"; return; }
+  [[ -w $(dirname -- "$dir") ]] || { echo "its parent folder isn't writable"; return; }
+  is_mounted "$dir" && { echo "it is a mountpoint already"; return; }
+  [[ $(stat -f -c %T -- "$dir") == fuseblk || $(stat -f -c %T -- "$dir") == fuse* ]] && { echo "it is on a FUSE filesystem"; return; }
+  if [[ $(stat -f -c %T -- "$dir") == btrfs ]] && [[ $(stat -c %i -- "$dir") == 256 ]]; then
+    echo "it is a btrfs subvolume"; return
+  fi
+  if (( ! FORCE_PATH )); then
+    local rel=${dir#"$home"/} top
+    if [[ $dir == "$home"/* ]]; then
+      top=${rel%%/*}
+      case $top in
+        .config|.local|.cache|.ssh|.gnupg|.mozilla|.pki|.var|.bun|.cargo|.npm|.rustup)
+          echo "apps need ~/$top readable at login (override with --force-path)"; return ;;
+      esac
+    fi
+  fi
+  local other
+  while IFS= read -r other; do
+    [[ -z $other ]] && continue
+    [[ $dir == "$other"/* ]] && { echo "it is inside the locked folder $other"; return; }
+    [[ $other == "$dir"/* ]] && { echo "it contains the locked folder $other"; return; }
+  done < <(reg_dirs)
+  [[ -e $(store_for "$dir") ]] && { echo "$(store_for "$dir") already exists"; return; }
+  local special
+  special=$(find "$dir" \( -type b -o -type c -o -type s \) -print -quit 2>/dev/null)
+  [[ -n $special ]] && { echo "it holds a device or socket file ($special)"; return; }
+  local users
+  users=$(users_of "$dir")
+  [[ -n $users ]] && { echo "it is in use by: $(echo $users)"; return; }
+  return 0
+}
+
+auto_written() { # folders apps write into by themselves
+  local dir=$1 home d
+  home=$(abspath "$HOME")
+  for d in Downloads Desktop Dropbox "Pictures/Screenshots" Videos/Screencasts; do
+    [[ $dir == "$home/$d" ]] && return 0
+  done
+  return 1
+}
+
+# ---------------------------------------------------------------- commands
+
+cmd_lock_folder() {
+  local dir=$1 why store mode size avail
+  dir=$(abspath "$dir")
+  reg_has "$dir" && die "already a locked folder: $dir"
+  why=$(refuse_path "$dir")
+  [[ -n $why ]] && die "can't lock $dir: $why"
+  if auto_written "$dir"; then
+    confirm "Apps save into $dir on their own; those saves will fail while it's locked. Lock it anyway?" || die "cancelled"
+  fi
+
+  store=$(store_for "$dir")
+  mode=$(stat -c %a -- "$dir")
+  size=$(du -sb -- "$dir" | cut -f1)
+  avail=$(df -B1 --output=avail -- "$(dirname -- "$dir")" | tail -1)
+  (( avail > size + size / 10 + 10485760 )) || die "not enough free space: need about $(( (size + size/10) / 1048576 )) MB"
+
+  # Shared password: if other lockboxes exist, the password should open one.
+  local -a existing=()
+  mapfile -t existing < <(reg_dirs)
+  if (( OWN_PASSWORD )) || (( ${#existing[@]} == 0 )); then
+    read_password "New password for $(basename -- "$dir")" confirm
+  else
+    read_password "Lockbox password"
+    local ok=0 other
+    for other in "${existing[@]}"; do
+      password_opens "$(reg_get "$other" store)" && { ok=1; break; }
+    done
+    if (( ! ok )); then
+      confirm "That password opens none of your other locked folders. Make it this folder's own password?" \
+        || die "cancelled (use --own-password to give it its own)"
+    fi
+  fi
+
+  say "Locking $dir…"
+  mkdir -m 700 -- "$store"
+  reg_add "$dir" "$store" "$mode" creating
+  printf '%s\n' "$PW" | gocryptfs -init -q -- "$store" >/dev/null || { rollback_create "$dir"; die "could not create the encrypted store"; }
+
+  local tmp="$RUNTIME/convert-$(echo -n "$dir" | sha256sum | cut -c1-16)"
+  mkdir -p -m 700 -- "$tmp"
+  local err
+  err=$(mount_store "$store" "$tmp" 0) || { rollback_create "$dir"; die "could not open the new store: $err"; }
+
+  # Copy in, then verify both content (checksums) and metadata, both ways.
+  if ! rsync -aHX --numeric-ids -- "$dir/" "$tmp/"; then
+    fusermount3 -u -- "$tmp" || true; rollback_create "$dir"; die "copy failed; $dir is untouched"
+  fi
+  local diff
+  diff=$(rsync -aHXc --numeric-ids --delete -n --out-format='%i %n' -- "$dir/" "$tmp/" | grep -v ' \./$' || true)
+  if [[ -n $diff ]]; then
+    fusermount3 -u -- "$tmp" || true; rollback_create "$dir"
+    die "verification failed; $dir is untouched. Differences:"$'\n'"$diff"
+  fi
+  fusermount3 -u -- "$tmp" && rmdir -- "$tmp"
+  reg_set "$dir" state copied
+  fail_point copied
+
+  # Swap: the original moves aside, the folder becomes the locked shell.
+  local old
+  old="$(dirname -- "$dir")/.$(basename -- "$dir").plain-old"
+  [[ -e $old ]] && die "$old exists; run lockbox doctor"
+  mv -T -- "$dir" "$old"
+  make_locked_shell "$dir"
+  reg_set "$dir" state swapped
+  fail_point swapped
+
+  rm -rf --one-file-system -- "$old"
+  reg_set "$dir" state ok
+  say "Locked $dir"
+
+  if interactive && (( ! USE_STDIN )); then
+    say ""
+    say "Recovery key for this folder. Save it somewhere safe (a password manager)."
+    say "Without the password AND this key, these files can't be recovered:"
+    printf '%s\n' "$PW" | gocryptfs-xray -dumpmasterkey "$store/gocryptfs.conf" 2>/dev/null | sed 's/^/  /'
+  else
+    say "Get its recovery key with: lockbox recovery-key '$dir'"
+  fi
+  say "Note: copies deleted from disk may linger in free space until TRIM; for very"
+  say "sensitive files, lock an empty folder first and move them in afterwards."
+}
+
+rollback_create() { # undo a conversion whose original is still in place
+  local dir=$1 store
+  store=$(reg_get "$dir" store)
+  local tmp="$RUNTIME/convert-$(echo -n "$dir" | sha256sum | cut -c1-16)"
+  is_mounted "$tmp" && fusermount3 -u -z -- "$tmp" 2>/dev/null
+  rmdir -- "$tmp" 2>/dev/null || true
+  [[ -n $store && -d $store && $store == */.*.lockbox ]] && rm -rf --one-file-system -- "$store"
+  reg_del "$dir"
+}
+
+unlock_one() { # unlock_one DIR (uses $PW) -> 0 ok, 1 failed (message on stdout)
+  local dir=$1 store idle err
+  is_mounted "$dir" && return 0
+  [[ $(reg_get "$dir" state) == ok ]] || { echo "unfinished, run lockbox doctor"; return 1; }
+  store=$(reg_get "$dir" store)
+  idle=$(reg_get "$dir" idle); idle=${idle:-$(setting idle 10m)}
+  [[ -f $store/gocryptfs.conf ]] || { echo "store missing: $store"; return 1; }
+  [[ -d $dir ]] || make_locked_shell "$dir"
+  # fusermount3 needs the folder writable. Hold it open first, so that once
+  # the mount covers it we can make the folder underneath read-only again
+  # through that handle: then a lock by gocryptfs itself (idle) leaves it
+  # sealed too, and nothing can be saved into it unencrypted.
+  exec 8<"$dir"
+  chmod u+w -- "$dir"
+  if ! err=$(mount_store "$store" "$dir" "$idle"); then
+    chmod 555 -- "$dir"; exec 8<&-
+    echo "$err"; return 1
+  fi
+  chmod 555 -- "/proc/$BASHPID/fd/8" || warn "could not reseal the folder under $dir"
+  exec 8<&-
+}
+
+cmd_unlock() {
+  local dir msg
+  if (( ALL )); then
+    local -a locked=() failed=()
+    while IFS= read -r dir; do
+      [[ -n $dir ]] && ! is_mounted "$dir" && locked+=("$dir")
+    done < <(reg_dirs)
+    (( ${#locked[@]} )) || { say "Nothing is locked."; return 0; }
+    read_password "Lockbox password"
+    for dir in "${locked[@]}"; do
+      if msg=$(unlock_one "$dir"); then say "Unlocked $dir"; else failed+=("$dir ($msg)"); fi
+    done
+    PW=""
+    (( ${#failed[@]} )) && { printf 'Still locked: %s\n' "${failed[@]}" >&2; return 1; }
+    return 0
+  fi
+  dir=$(registered_dir "$1")
+  is_mounted "$dir" && { say "Already unlocked: $dir"; return 0; }
+  read_password "Password for $(basename -- "$dir")"
+  msg=$(unlock_one "$dir") || { PW=""; die "$dir: $msg"; }
+  PW=""
+  say "Unlocked $dir"
+}
+
+lock_one() { # lock_one DIR FORCE -> 0 locked, 2 busy
+  local dir=$1 force=$2 rc=0
+  if is_mounted "$dir"; then
+    clean_traces "$dir"
+    unmount_dir "$dir" "$force" || rc=$?
+    (( rc == 0 )) || return "$rc"
+  fi
+  # Re-seal the shell, whatever state it was left in.
+  chmod u+w -- "$dir" 2>/dev/null || true
+  if [[ ! -f $dir/$PLACEHOLDER ]]; then
+    placeholder_text "$dir" >"$dir/$PLACEHOLDER"; chmod 444 -- "$dir/$PLACEHOLDER"
+  fi
+  chmod 555 -- "$dir"
+}
+
+cmd_lock() {
+  local -a dirs=() busy=()
+  local dir rc
+  if (( ALL )); then mapfile -t dirs < <(reg_dirs); else dirs=("$(registered_dir "$1")"); fi
+  for dir in "${dirs[@]}"; do
+    [[ -z $dir ]] && continue
+    [[ $(reg_get "$dir" state) == ok ]] || continue
+    rc=0; lock_one "$dir" "$FORCE" || rc=$?
+    if (( rc == 2 )); then
+      local users; users=$(users_of "$dir" | tr '\n' ' ')
+      if (( ! ALL )) && (( ! FORCE )) && interactive; then
+        if confirm "$dir is in use by: ${users}. Lock anyway (those apps lose access, unsaved work may fail to save)?"; then
+          rc=0; lock_one "$dir" 1 || rc=$?
+        fi
+      fi
+      (( rc == 2 )) && busy+=("$dir — in use by: ${users:-unknown}")
+    fi
+    (( rc == 0 )) && say "Locked $dir"
+  done
+  if (( ${#busy[@]} )); then
+    printf 'Still unlocked: %s\n' "${busy[@]}" >&2
+    notify "Still unlocked, files open: $(printf '%s; ' "${busy[@]}")"
+    return 2
+  fi
+}
+
+cmd_status() {
+  local dir state shown
+  local -a rows=()
+  while IFS= read -r dir; do
+    [[ -z $dir ]] && continue
+    state=$(reg_get "$dir" state)
+    if [[ $state != ok ]]; then shown="unfinished"
+    elif is_mounted "$dir"; then shown="unlocked"
+    else shown="locked"; fi
+    rows+=("$dir"$'\t'"$shown")
+  done < <(reg_dirs)
+  if (( JSON )); then
+    printf '%s\n' "${rows[@]}" | jq -R -s -c '[split("\n")[] | select(length>0) | split("\t") | {path: .[0], state: .[1]}]'
+  else
+    (( ${#rows[@]} )) || { say "No locked folders. Lock one with: lockbox lock-folder DIR"; return 0; }
+    printf '%s\n' "${rows[@]}" | awk -F'\t' '{printf "%-9s %s\n", $2, $1}'
+  fi
+}
+
+cmd_remove_lock() {
+  local dir store mode old err
+  dir=$(registered_dir "$1")
+  store=$(reg_get "$dir" store)
+  mode=$(reg_get "$dir" mode)
+  [[ $(reg_get "$dir" state) == ok ]] || die "unfinished; run lockbox doctor first"
+  if is_mounted "$dir"; then
+    lock_one "$dir" 0 || die "$dir is in use; close it first"
+  fi
+  read_password "Password for $(basename -- "$dir")"
+  local tmp="$RUNTIME/remove-$(echo -n "$dir" | sha256sum | cut -c1-16)"
+  local out
+  out="$(dirname -- "$dir")/.$(basename -- "$dir").unlocking"
+  [[ -e $out ]] && die "$out exists; run lockbox doctor"
+  mkdir -p -m 700 -- "$tmp"
+  err=$(mount_store "$store" "$tmp" 0) || { PW=""; rmdir -- "$tmp"; die "$err"; }
+  PW=""
+  mkdir -m 700 -- "$out"
+  if ! rsync -aHX --numeric-ids -- "$tmp/" "$out/"; then
+    fusermount3 -u -- "$tmp"; rm -rf --one-file-system -- "$out"; die "copy failed; still locked"
+  fi
+  local diff
+  diff=$(rsync -aHXc --numeric-ids --delete -n --out-format='%i %n' -- "$tmp/" "$out/" | grep -v ' \./$' || true)
+  fusermount3 -u -- "$tmp" && rmdir -- "$tmp"
+  [[ -z $diff ]] || { rm -rf --one-file-system -- "$out"; die "verification failed; still locked"; }
+  reg_set "$dir" state removing
+  fail_point removing
+
+  chmod u+w -- "$dir"
+  rm -f -- "$dir/$PLACEHOLDER"
+  rmdir -- "$dir" || die "$dir has unexpected files; run lockbox doctor"
+  mv -T -- "$out" "$dir"
+  chmod "$mode" -- "$dir"
+  rm -rf --one-file-system -- "$store"
+  reg_del "$dir"
+  say "Removed the lock: $dir is a plain folder again"
+}
+
+cmd_passwd() {
+  local -a targets=() all=()
+  local dir new
+  mapfile -t all < <(reg_dirs)
+  read_password "Current password"
+  local old=$PW
+  if [[ -n ${1:-} ]]; then
+    dir=$(registered_dir "$1")
+    password_opens "$(reg_get "$dir" store)" || die "wrong password"
+    targets=("$dir")
+  else
+    for dir in "${all[@]}"; do
+      [[ -n $dir ]] && password_opens "$(reg_get "$dir" store)" && targets+=("$dir")
+    done
+    (( ${#targets[@]} )) || die "that password opens no locked folder"
+  fi
+  read_password "New password" confirm
+  new=$PW
+  for dir in "${targets[@]}"; do
+    printf '%s\n%s\n' "$old" "$new" | gocryptfs -passwd -q -- "$(reg_get "$dir" store)" >/dev/null \
+      || { old=""; new=""; die "failed for $dir (others may already use the new password)"; }
+    say "Changed: $dir"
+  done
+  old=""; new=""; PW=""
+}
+
+cmd_recovery_key() {
+  local dir
+  dir=$(registered_dir "$1")
+  read_password "Password for $(basename -- "$dir")"
+  printf '%s\n' "$PW" | gocryptfs-xray -dumpmasterkey "$(reg_get "$dir" store)/gocryptfs.conf" 2>/dev/null || { PW=""; die "wrong password"; }
+  PW=""
+}
+
+cmd_check() {
+  local dir
+  dir=$(registered_dir "$1")
+  read_password "Password for $(basename -- "$dir")"
+  printf '%s\n' "$PW" | gocryptfs -fsck -q -- "$(reg_get "$dir" store)" && say "No problems found." || { PW=""; die "problems found (see above)"; }
+  PW=""
+}
+
+cmd_scan() {
+  local root conf store dir found=0
+  for root in "$@"; do
+    while IFS= read -r -d '' conf; do
+      store=$(dirname -- "$conf")
+      [[ $(basename -- "$store") == .*.lockbox ]] || continue
+      dir="$(dirname -- "$store")/$(basename -- "$store" .lockbox)"
+      dir="$(dirname -- "$dir")/$(basename -- "$dir" | sed 's/^\.//')"
+      reg_has "$dir" && continue
+      [[ -d $dir ]] || make_locked_shell "$dir"
+      reg_add "$dir" "$store" 755 ok
+      say "Found $dir"; found=$((found + 1))
+    done < <(find "$(abspath "$root")" -xdev -maxdepth 8 -path '*/.*.lockbox/gocryptfs.conf' -print0 2>/dev/null)
+  done
+  say "$found new locked folder(s)."
+}
+
+cmd_doctor() {
+  local dir state store old out problems=0
+  command -v gocryptfs >/dev/null || { say "✗ gocryptfs is not installed (sudo pacman -S gocryptfs)"; problems=1; }
+  while IFS= read -r dir; do
+    [[ -z $dir ]] && continue
+    state=$(reg_get "$dir" state); store=$(reg_get "$dir" store)
+    old="$(dirname -- "$dir")/.$(basename -- "$dir").plain-old"
+    out="$(dirname -- "$dir")/.$(basename -- "$dir").unlocking"
+    case $state in
+      ok)
+        [[ -f $store/gocryptfs.conf ]] || { say "✗ $dir: its store $store is missing"; problems=1; }
+        if is_mounted "$dir" && ! gocryptfs_pid "$dir" >/dev/null; then
+          say "• $dir: dead mount, cleaning up"; fusermount3 -u -z -- "$dir" 2>/dev/null || true; lock_one "$dir" 0 || true
+        elif ! is_mounted "$dir" && [[ ! -f $dir/$PLACEHOLDER || $(stat -c %a -- "$dir" 2>/dev/null) != 555 ]]; then
+          say "• $dir: resealing the locked folder"; lock_one "$dir" 0 || true
+        fi
+        ;;
+      creating|copied)
+        say "• $dir: locking was interrupted before the swap; original intact, rolling back"
+        rollback_create "$dir" ;;
+      swapped)
+        if [[ -d $old ]]; then
+          say "• $dir: locking was interrupted after verification; finishing"
+          rm -rf --one-file-system -- "$old"
+        fi
+        reg_set "$dir" state ok ;;
+      removing)
+        if [[ -d $out && -d $dir ]]; then
+          say "• $dir: removing the lock was interrupted; finishing"
+          chmod u+w -- "$dir"; rm -f -- "$dir/$PLACEHOLDER"; rmdir -- "$dir" && mv -T -- "$out" "$dir"
+        elif [[ -d $out && ! -e $dir ]]; then
+          mv -T -- "$out" "$dir"
+        fi
+        if [[ -d $dir && ! -d $out ]]; then
+          chmod "$(reg_get "$dir" mode)" -- "$dir"
+          [[ -d $store && $store == */.*.lockbox ]] && rm -rf --one-file-system -- "$store"
+          reg_del "$dir"
+        fi ;;
+      *) say "✗ $dir: unknown state '$state'"; problems=1 ;;
+    esac
+  done < <(reg_dirs)
+  if grep -q 'resume=' /proc/cmdline 2>/dev/null; then
+    say "! Hibernation is set up: an unlocked folder's key could be written into the hibernation image."
+  fi
+  local c
+  for c in /etc/snapper/configs/*; do
+    [[ $(basename "$c") == root ]] && continue
+    say "! Snapper config '$(basename "$c")' may keep old unencrypted copies of folders locked after a snapshot."
+  done
+  (( problems )) && return 1
+  say "All good."
+}
+
+usage() {
+  cat <<'EOF'
+lockbox — lock any folder with a password (gocryptfs)
+
+  lockbox lock-folder DIR [--own-password] [--yes] [--force-path]
+                                 encrypt DIR in place and lock it
+  lockbox unlock DIR | --all     ask for the password and unlock
+  lockbox lock DIR | --all [--force]
+                                 lock again (--force: even with files open)
+  lockbox status [--json]        list locked folders
+  lockbox remove-lock DIR        decrypt DIR back into a plain folder
+  lockbox passwd [DIR]           change the password (all folders using it, or DIR)
+  lockbox recovery-key DIR       show DIR's recovery key
+  lockbox check DIR              check DIR's encrypted store for damage
+  lockbox scan PATH...           find locked folders (after a reinstall)
+  lockbox doctor                 finish or undo interrupted work, find problems
+
+  --stdin   read the password from standard input (one line)
+EOF
+}
+
+# ---------------------------------------------------------------- main
+
+ASSUME_YES=0 USE_STDIN=0 OWN_PASSWORD=0 FORCE_PATH=0 FORCE=0 ALL=0 JSON=0
+args=()
+for a in "$@"; do
+  case $a in
+    --yes|-y) ASSUME_YES=1 ;;
+    --stdin) USE_STDIN=1 ;;
+    --own-password) OWN_PASSWORD=1 ;;
+    --force-path) FORCE_PATH=1 ;;
+    --force) FORCE=1 ;;
+    --all) ALL=1 ;;
+    --json) JSON=1 ;;
+    --version) echo "lockbox $VERSION"; exit 0 ;;
+    -h|--help) usage; exit 0 ;;
+    -*) die "unknown option $a" ;;
+    *) args+=("$a") ;;
+  esac
+done
+set -- "${args[@]}"
+(( $# )) || { usage; exit 1; }
+cmd=$1; shift
+
+need_dir() { [[ -n ${1:-} ]] || die "$cmd needs a folder"; }
+
+reg_init
+case $cmd in
+  status) cmd_status ;;
+  lock-folder) need_dir "${1:-}"; take_lock; cmd_lock_folder "$1" ;;
+  unlock) (( ALL )) || need_dir "${1:-}"; take_lock; cmd_unlock "${1:-}" ;;
+  lock) (( ALL )) || need_dir "${1:-}"; take_lock; cmd_lock "${1:-}" ;;
+  remove-lock) need_dir "${1:-}"; take_lock; cmd_remove_lock "$1" ;;
+  passwd) take_lock; cmd_passwd "${1:-}" ;;
+  recovery-key) need_dir "${1:-}"; cmd_recovery_key "$1" ;;
+  check) need_dir "${1:-}"; cmd_check "$1" ;;
+  scan) (( $# )) || set -- "$HOME"; take_lock; cmd_scan "$@" ;;
+  doctor) take_lock; cmd_doctor ;;
+  *) usage; exit 1 ;;
+esac
