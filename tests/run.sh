@@ -272,6 +272,22 @@ LOCKBOX_TEST_FAIL_AT=removing lbpw "$P1" remove-lock "$HOME/docs/Photos" >/dev/n
 lb doctor >/dev/null 2>&1
 check "interrupted remove-lock finished by doctor" bash -c "test -f '$HOME/docs/Photos/p.txt' && ! test -e '$HOME/docs/.Photos.lockbox' && ! '$LB' status | grep -q Photos"
 
+echo "== names the mount table escapes (space, backslash)"
+SP="$HOME/docs/My Notes \\ 2"
+mkdir -p "$SP" && echo hi >"$SP/n.txt"
+check "lock-folder with a space and a backslash" lbpw "$P1" lock-folder "$SP"
+check "  status says locked" bash -c "'$LB' status --json | jq -e --arg p \"\$1\" '.[] | select(.path == \$p and .state == \"locked\")'" _ "$SP"
+check "  unlock" lbpw "$P1" unlock "$SP"
+check "  status says unlocked" bash -c "'$LB' status --json | jq -e --arg p \"\$1\" '.[] | select(.path == \$p and .state == \"unlocked\")'" _ "$SP"
+check "  unlock again: already unlocked" bash -c "printf '%s\n' '$P1' | '$LB' --stdin unlock \"\$1\" | grep -q 'Already unlocked'" _ "$SP"
+check "  lock" lb lock "$SP"
+refute "  not mounted" mounted "$SP"
+
+echo "== lock --all re-seals a locked folder whose mode was changed"
+chmod 755 "$SP"
+check "lock --all" lb lock --all
+check "  back to 555" test "$(mode "$SP")" = 555
+
 echo
 echo "passed $PASS, failed $FAIL"
 (( FAIL == 0 ))

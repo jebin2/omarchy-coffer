@@ -93,6 +93,8 @@ reg_add() { reg_write '.lockboxes[$d] = {store: $s, mode: $m, state: $st}' --arg
 # shellcheck disable=SC2016
 reg_del() { reg_write 'del(.lockboxes[$d])' --arg d "$1"; }
 reg_dirs() { jq -r '.lockboxes | keys[]' "$REGISTRY"; }
+# "STATE<tab>DIR" for every locked folder, from one read of the registry.
+reg_states() { jq -r '.lockboxes | to_entries[] | "\(.value.state // "")\t\(.key)"' "$REGISTRY"; }
 
 # One operation at a time, across every lockbox command.
 take_lock() {
@@ -118,7 +120,24 @@ registered_dir() { # resolve DIR argument to a registered lockbox
   echo "$dir"
 }
 
-is_mounted() { findmnt -rn --mountpoint "$1" >/dev/null 2>&1; }
+# The kernel's mount table, read by bash itself: no process, which keeps the
+# watcher's tick and Folio's poll cheap. It writes space, tab, newline and
+# backslash in paths as octal escapes (\040). MOUNTED holds every mountpoint (any
+# type); GOCRYPTFS_MOUNTS counts gocryptfs ones.
+declare -A MOUNTED=()
+GOCRYPTFS_MOUNTS=0
+load_mounts() {
+  local _src mnt type _rest
+  MOUNTED=() GOCRYPTFS_MOUNTS=0
+  while read -r _src mnt type _rest; do
+    # Exactly three digits each: as \0NNN, %b can't take a digit after one.
+    [[ $mnt == *\\* ]] && printf -v mnt '%b' "${mnt//\\/\\0}"
+    MOUNTED[$mnt]=1
+    [[ $type == fuse.gocryptfs ]] && GOCRYPTFS_MOUNTS=$(( GOCRYPTFS_MOUNTS + 1 ))
+  done </proc/self/mounts
+  return 0
+}
+is_mounted() { load_mounts; [[ -n ${MOUNTED[$1]:-} ]]; }
 
 # Processes of ours using DIR, as "name(pid)" lines. With "files", only those
 # with a file open in it: those are what a lock could cost work. Processes
@@ -343,11 +362,14 @@ copy_differences() { # copy_differences SRC DST
 
 # rsync SRC/ DST/ with progress: rsync's own running percentage.
 copy_with_progress() { # copy_with_progress SRC DST
-  local line pct
+  local line pct last=""
+  # rsync prints a line for every file; act only when the percentage moves.
   rsync -aHX --numeric-ids --info=progress2 --no-inc-recursive -- "$1/" "$2/" |
     tr '\r' '\n' | while IFS= read -r line; do
       [[ $line =~ [[:space:]]([0-9]{1,3})%[[:space:]] ]] || continue
       pct=${BASH_REMATCH[1]}
+      [[ $pct == "$last" ]] && continue
+      last=$pct
       progress_update copying "$pct"
     done
   return "${PIPESTATUS[0]}"
@@ -574,7 +596,9 @@ lock_one() { # lock_one DIR FORCE -> 0 locked, 2 busy
     unmount_dir "$dir" "$force" || rc=$?
     (( rc == 0 )) || return "$rc"
   fi
-  # Re-seal the shell, whatever state it was left in.
+  # Re-seal the shell, whatever state it was left in (nothing to do when it
+  # already is: read-only with its placeholder).
+  [[ ! -w $dir && -f $dir/$PLACEHOLDER ]] && return 0
   chmod u+w -- "$dir" 2>/dev/null || true
   if [[ ! -f $dir/$PLACEHOLDER ]]; then
     placeholder_text "$dir" >"$dir/$PLACEHOLDER"; chmod 444 -- "$dir/$PLACEHOLDER"
@@ -586,10 +610,14 @@ cmd_lock() {
   local -a dirs=() busy=()
   local dir rc
   (( ALL )) && [[ -n ${LOCKBOX_URGENT:-} ]] && stop_work_mounts
-  if (( ALL )); then mapfile -t dirs < <(reg_dirs); else dirs=("$(registered_dir "$1")"); fi
+  if (( ALL )); then
+    mapfile -t dirs < <(reg_states | sed -n 's/^ok\t//p')
+  else
+    dirs=("$(registered_dir "$1")")
+    [[ $(reg_get "${dirs[0]}" state) == ok ]] || dirs=()
+  fi
   for dir in "${dirs[@]}"; do
     [[ -z $dir ]] && continue
-    [[ $(reg_get "$dir" state) == ok ]] || continue
     rc=0; lock_one "$dir" "$FORCE" || rc=$?
     # Busy only because something stands in it: lock anyway.
     if (( rc == 2 )) && [[ -z $(users_of "$dir" files) ]]; then
@@ -614,20 +642,23 @@ cmd_lock() {
 }
 
 cmd_status() {
+  # Folio asks every few seconds: one registry read, one mount-table read,
+  # and progress files only while something is being locked or unlocked.
   local dir state shown prog percent
-  local -a rows=()
-  while IFS= read -r dir; do
+  local -a rows=() progress=("$RUNTIME"/progress/*.json)
+  load_mounts
+  while IFS=$'\t' read -r state dir; do
     [[ -z $dir ]] && continue
-    state=$(reg_get "$dir" state) percent=""
-    prog="$RUNTIME/progress/$(path_id "$dir").json"
-    if [[ -f $prog ]] && kill -0 "$(jq -r '.pid // 0' "$prog" 2>/dev/null)" 2>/dev/null; then
+    percent="" prog=""
+    (( ${#progress[@]} )) && prog="$RUNTIME/progress/$(path_id "$dir").json"
+    if [[ -n $prog && -f $prog ]] && kill -0 "$(jq -r '.pid // 0' "$prog" 2>/dev/null)" 2>/dev/null; then
       shown=$(jq -r 'if .action == "remove" then "removing" else "locking" end' "$prog")
       percent=$(jq -r 'if .phase == "checking" then "checking" else (.percent | tostring) end' "$prog")
     elif [[ $state != ok ]]; then shown="unfinished"
-    elif is_mounted "$dir"; then shown="unlocked"
+    elif [[ -n ${MOUNTED[$dir]:-} ]]; then shown="unlocked"
     else shown="locked"; fi
     rows+=("$dir"$'\t'"$shown"$'\t'"$percent")
-  done < <(reg_dirs)
+  done < <(reg_states)
   if (( JSON )); then
     printf '%s\n' "${rows[@]}" | jq -R -s -c '[split("\n")[] | select(length>0) | split("\t")
       | {path: .[0], state: .[1]} + (if (.[2] // "") == "" then {} elif .[2] == "checking" then {progress: "checking"} else {progress: (.[2] | tonumber)} end)]'
@@ -815,10 +846,14 @@ stop_work_mounts() {
   return 0
 }
 
+# The watcher asks every 2 s. With no gocryptfs mount at all (the usual
+# case) that's answered without starting a single process.
 any_unlocked() {
   local dir
+  load_mounts
+  (( GOCRYPTFS_MOUNTS )) || return 1
   while IFS= read -r dir; do
-    [[ -n $dir ]] && is_mounted "$dir" && return 0
+    [[ -n $dir && -n ${MOUNTED[$dir]:-} ]] && return 0
   done < <(reg_dirs)
   return 1
 }
