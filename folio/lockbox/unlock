@@ -1,0 +1,3 @@
+#!/bin/bash
+# Right-click on the placeholder file inside a locked folder.
+lockbox gui unlock "$(dirname -- "$1")"

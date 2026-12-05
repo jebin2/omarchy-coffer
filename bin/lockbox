@@ -29,6 +29,8 @@ trap 'PW=""' EXIT
 # ---------------------------------------------------------------- output
 
 die() { echo "lockbox: $*" >&2; exit 1; }
+# Exit 3 means the password was wrong, so a password box can ask again.
+die_password() { echo "lockbox: $*" >&2; exit 3; }
 say() { echo "$*"; }
 warn() { echo "lockbox: $*" >&2; }
 interactive() { [[ -t 0 && -t 2 ]]; }
@@ -104,13 +106,18 @@ registered_dir() { # resolve DIR argument to a registered lockbox
 
 is_mounted() { findmnt -rn --mountpoint "$1" >/dev/null 2>&1; }
 
-# Processes of ours with their working folder, root or an open file under DIR.
-users_of() { # prints "name(pid)" lines
-  local dir=$1 p link name
+# Processes of ours using DIR, as "name(pid)" lines. With "files", only those
+# with a file open in it: those are what a lock could cost work. Processes
+# merely standing in it (a terminal, Folio showing it) are left on the
+# locked view instead, so they don't hold a lock up.
+users_of() { # users_of DIR [files]
+  local dir=$1 only_files=${2:-} p link name
+  local -a links
   for p in /proc/[0-9]*; do
     [[ -O $p ]] || continue
     [[ ${p#/proc/} == "$$" || ${p#/proc/} == "$BASHPID" ]] && continue
-    for link in "$p/cwd" "$p/root" "$p"/fd/*; do
+    if [[ $only_files == files ]]; then links=("$p"/fd/*); else links=("$p/cwd" "$p/root" "$p"/fd/*); fi
+    for link in "${links[@]}"; do
       link=$(readlink -- "$link" 2>/dev/null) || continue
       if [[ $link == "$dir" || $link == "$dir"/* ]]; then
         name=$(cat "$p/comm" 2>/dev/null) || name=?
@@ -289,8 +296,8 @@ refuse_path() { # why DIR can't be locked, or nothing
   special=$(find "$dir" \( -type b -o -type c -o -type s \) -print -quit 2>/dev/null)
   [[ -n $special ]] && { echo "it holds a device or socket file ($special)"; return; }
   local users
-  users=$(users_of "$dir")
-  [[ -n $users ]] && { echo "it is in use by: $(echo $users)"; return; }
+  users=$(users_of "$dir" files)
+  [[ -n $users ]] && { echo "files in it are open in: $(echo $users)"; return; }
   return 0
 }
 
@@ -333,8 +340,12 @@ cmd_lock_folder() {
       password_opens "$(reg_get "$other" store)" && { ok=1; break; }
     done
     if (( ! ok )); then
-      confirm "That password opens none of your other locked folders. Make it this folder's own password?" \
-        || die "cancelled (use --own-password to give it its own)"
+      if interactive && (( ! USE_STDIN )); then
+        confirm "That password opens none of your other locked folders. Make it this folder's own password?" \
+          || die "cancelled (use --own-password to give it its own)"
+      elif (( ! ASSUME_YES )); then
+        die_password "that isn't your Lockbox password (use --own-password to give this folder its own)"
+      fi
     fi
   fi
 
@@ -438,7 +449,7 @@ cmd_unlock() {
   dir=$(registered_dir "$1")
   is_mounted "$dir" && { say "Already unlocked: $dir"; return 0; }
   read_password "Password for $(basename -- "$dir")"
-  msg=$(unlock_one "$dir") || { PW=""; die "$dir: $msg"; }
+  msg=$(unlock_one "$dir") || { PW=""; [[ $msg == "wrong password" ]] && die_password "$dir: $msg"; die "$dir: $msg"; }
   PW=""
   say "Unlocked $dir"
   stale_shell_hint "$dir"
@@ -477,8 +488,12 @@ cmd_lock() {
     [[ -z $dir ]] && continue
     [[ $(reg_get "$dir" state) == ok ]] || continue
     rc=0; lock_one "$dir" "$FORCE" || rc=$?
+    # Busy only because something stands in it: lock anyway.
+    if (( rc == 2 )) && [[ -z $(users_of "$dir" files) ]]; then
+      rc=0; lock_one "$dir" 1 || rc=$?
+    fi
     if (( rc == 2 )); then
-      local users; users=$(users_of "$dir" | tr '\n' ' ')
+      local users; users=$(users_of "$dir" files | tr '\n' ' ')
       if (( ! ALL )) && (( ! FORCE )) && interactive; then
         if confirm "$dir is in use by: ${users}. Lock anyway (those apps lose access, unsaved work may fail to save)?"; then
           rc=0; lock_one "$dir" 1 || rc=$?
@@ -529,8 +544,9 @@ cmd_remove_lock() {
   out="$(dirname -- "$dir")/.$(basename -- "$dir").unlocking"
   [[ -e $out ]] && die "$out exists; run lockbox doctor"
   mkdir -p -m 700 -- "$tmp"
-  err=$(mount_store "$store" "$tmp" 0) || { PW=""; rmdir -- "$tmp"; die "$err"; }
+  err=$(mount_store "$store" "$tmp" 0) || { PW=""; rmdir -- "$tmp"; [[ $err == "wrong password" ]] && die_password "$err"; die "$err"; }
   PW=""
+  say "Removing the lock from $dir…"
   mkdir -m 700 -- "$out"
   if ! rsync -aHX --numeric-ids -- "$tmp/" "$out/"; then
     fusermount3 -u -- "$tmp"; rm -rf --one-file-system -- "$out"; die "copy failed; still locked"
@@ -582,7 +598,7 @@ cmd_recovery_key() {
   local dir
   dir=$(registered_dir "$1")
   read_password "Password for $(basename -- "$dir")"
-  printf '%s\n' "$PW" | gocryptfs-xray -dumpmasterkey "$(reg_get "$dir" store)/gocryptfs.conf" 2>/dev/null || { PW=""; die "wrong password"; }
+  printf '%s\n' "$PW" | gocryptfs-xray -dumpmasterkey "$(reg_get "$dir" store)/gocryptfs.conf" 2>/dev/null || { PW=""; die_password "wrong password"; }
   PW=""
 }
 
@@ -664,6 +680,99 @@ cmd_doctor() {
   say "All good."
 }
 
+# ---------------------------------------------------------------- desktop
+
+ROOT=$(cd "$(dirname "$(realpath "$0")")/.." && pwd)
+
+# Ask the shell's password card to unlock, lock-folder or remove-lock DIR and
+# wait for the outcome. Prints Folio's JSON result: {"path"/"notice"} on
+# success, {"error"} on failure, {} when cancelled.
+cmd_gui() {
+  local action=$1 dir=$2 method reqdir file reply
+  dir=$(abspath "$dir")
+  case $action in
+    unlock) method=unlock ;;
+    lock-folder) method=lockFolder ;;
+    remove-lock) method=removeLock ;;
+    *) die "gui: unknown action $action" ;;
+  esac
+  reqdir="${XDG_RUNTIME_DIR:?}/lockbox/requests"
+  mkdir -p -m 700 -- "$reqdir"
+  find "$reqdir" -type f -mmin +720 -delete 2>/dev/null || true
+  file="$reqdir/$(date +%s%N)-$$"
+  reply=$(omarchy-shell jebin2.lockbox "$method" "$dir" "$file" 2>/dev/null) || reply=""
+  if [[ $reply != ok ]]; then
+    jq -cn --arg e "The Lockbox password box isn't running. Turn it on with: omarchy plugin enable jebin2.lockbox" '{error: $e}'
+    return 1
+  fi
+  # No time limit: locking a big folder takes as long as it takes. Gone after
+  # 12 hours means the shell lost the request (restarted).
+  local waited=0
+  while [[ ! -f $file ]]; do
+    sleep 0.2; waited=$((waited + 1))
+    (( waited > 216000 )) && { jq -cn '{error: "No answer from the password box"}'; return 1; }
+  done
+  local out
+  out=$(cat -- "$file"); rm -f -- "$file"
+  if jq -e '.cancelled' <<<"$out" >/dev/null 2>&1; then echo '{}'; return 0; fi
+  if jq -e '.ok' <<<"$out" >/dev/null 2>&1; then
+    case $action in
+      unlock) jq -cn --arg p "$dir" '{path: $p}' ;;
+      lock-folder) jq -cn '{notice: "Locked."}' ;;
+      remove-lock) jq -cn --arg p "$dir" '{path: $p, notice: "Lock removed."}' ;;
+    esac
+    return 0
+  fi
+  jq -c '{error: (.error // "Something went wrong")}' <<<"$out"
+  return 1
+}
+
+# Double-clicking the placeholder: unlock its folder, then show it.
+cmd_open() {
+  local target=$1 dir
+  target=$(abspath "$target")
+  if [[ -d $target ]]; then dir=$target; else dir=$(dirname -- "$target"); fi
+  reg_has "$dir" || { notify "$dir isn't a locked folder."; return 1; }
+  if ! is_mounted "$dir"; then
+    local out
+    out=$(cmd_gui unlock "$dir") || { notify "$(jq -r '.error // "Could not unlock"' <<<"$out")"; return 1; }
+    [[ $out == "{}" ]] && return 0
+  fi
+  gdbus call --session --dest org.freedesktop.FileManager1 --object-path /org/freedesktop/FileManager1 \
+    --method org.freedesktop.FileManager1.ShowFolders "['file://$dir']" "" >/dev/null 2>&1 || xdg-open "$dir" >/dev/null 2>&1 &
+}
+
+cmd_setup() {
+  local data=${XDG_DATA_HOME:-$HOME/.local/share} ok=1
+  if ! command -v gocryptfs >/dev/null; then
+    say "Installing gocryptfs (asks for your password)…"
+    if command -v omarchy-pkg-add >/dev/null; then omarchy-pkg-add gocryptfs || ok=0; else sudo pacman -S --needed gocryptfs || ok=0; fi
+    (( ok )) || die "gocryptfs didn't install"
+  fi
+  mkdir -p "$HOME/.local/bin" "$data/folio/plugins" "$data/mime/packages" "$data/applications"
+  ln -sfn "$ROOT/bin/lockbox" "$HOME/.local/bin/lockbox"
+  ln -sfn "$ROOT/folio/lockbox" "$data/folio/plugins/lockbox"
+  cp -f "$ROOT/desktop/omarchy-lockbox.xml" "$data/mime/packages/omarchy-lockbox.xml"
+  update-mime-database "$data/mime" >/dev/null 2>&1 || warn "update-mime-database failed"
+  sed "s|@LOCKBOX@|$HOME/.local/bin/lockbox|" "$ROOT/desktop/lockbox-open.desktop" >"$data/applications/lockbox-open.desktop"
+  xdg-mime default lockbox-open.desktop application/x-omarchy-lockbox
+  update-desktop-database "$data/applications" >/dev/null 2>&1 || true
+  omarchy plugin enable jebin2.lockbox >/dev/null 2>&1 || warn "could not enable the jebin2.lockbox shell plugin"
+  say "Lockbox is set up. Right-click a folder in Folio and pick Lock Folder (press F5 in an open Folio first)."
+}
+
+cmd_uninstall() {
+  local data=${XDG_DATA_HOME:-$HOME/.local/share} dir
+  omarchy plugin disable jebin2.lockbox >/dev/null 2>&1 || true
+  rm -f "$data/folio/plugins/lockbox" "$data/mime/packages/omarchy-lockbox.xml" "$data/applications/lockbox-open.desktop"
+  update-mime-database "$data/mime" >/dev/null 2>&1 || true
+  update-desktop-database "$data/applications" >/dev/null 2>&1 || true
+  [[ $(readlink "$HOME/.local/bin/lockbox" 2>/dev/null) == "$ROOT/bin/lockbox" ]] && rm -f "$HOME/.local/bin/lockbox"
+  say "Lockbox is uninstalled. Your locked folders and their encrypted stores were NOT touched:"
+  while IFS= read -r dir; do [[ -n $dir ]] && say "  $dir  (store: $(reg_get "$dir" store))"; done < <(reg_dirs)
+  say "To get them back as plain folders, reinstall and use Remove Lock first."
+}
+
 usage() {
   cat <<'EOF'
 lockbox — lock any folder with a password (gocryptfs)
@@ -680,6 +789,9 @@ lockbox — lock any folder with a password (gocryptfs)
   lockbox check DIR              check DIR's encrypted store for damage
   lockbox scan PATH...           find locked folders (after a reinstall)
   lockbox doctor                 finish or undo interrupted work, find problems
+  lockbox setup | uninstall      install the Folio menu, password box and file type
+  lockbox gui ACTION DIR         ask the password box (unlock, lock-folder, remove-lock)
+  lockbox open PATH              unlock PATH's locked folder and show it in Folio
 
   --stdin   read the password from standard input (one line)
 EOF
@@ -722,5 +834,9 @@ case $cmd in
   check) need_dir "${1:-}"; cmd_check "$1" ;;
   scan) (( $# )) || set -- "$HOME"; take_lock; cmd_scan "$@" ;;
   doctor) take_lock; cmd_doctor ;;
+  gui) need_dir "${2:-}"; cmd_gui "$1" "$2" ;;
+  open) need_dir "${1:-}"; cmd_open "$1" ;;
+  setup) cmd_setup ;;
+  uninstall) cmd_uninstall ;;
   *) usage; exit 1 ;;
 esac

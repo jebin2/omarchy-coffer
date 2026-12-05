@@ -1,0 +1,14 @@
+{
+  "heading.unlock": "Unlock %1",
+  "heading.lock": "Lock %1 with your Lockbox password",
+  "heading.choose": "Choose a Lockbox password for %1",
+  "heading.repeat": "Type the password again",
+  "heading.remove": "Remove the lock from %1",
+  "field.password": "Password",
+  "field.checking": "Checking…",
+  "error.wrong": "Wrong password",
+  "error.notShared": "Not your Lockbox password",
+  "error.mismatch": "Didn't match, try again",
+  "error.failed": "Something went wrong",
+  "cancel": "Cancel"
+}

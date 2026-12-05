@@ -1,0 +1,14 @@
+{
+  "folio": 1,
+  "requires": ["lockbox", "jq"],
+  "poll": { "command": ["./status"], "every": 10 },
+  "section": { "title": "Locked Folders" },
+  "actions": [
+    { "id": "lock", "label": "Lock Folder", "types": ["inode/directory"], "single": true,
+      "command": ["./lock"], "busy": "Locking %1…" },
+    { "id": "unlock", "label": "Unlock", "types": ["application/x-omarchy-lockbox"], "single": true,
+      "command": ["./unlock"], "busy": "Unlocking…" },
+    { "id": "remove", "label": "Remove Lock", "types": ["application/x-omarchy-lockbox"], "single": true,
+      "command": ["./remove-lock"], "busy": "Removing the lock…" }
+  ]
+}

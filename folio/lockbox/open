@@ -1,0 +1,8 @@
+#!/bin/bash
+# Sidebar item: unlock if needed, then go there.
+dir=$1
+if lockbox status --json | jq -e --arg p "$dir" '.[] | select(.path == $p and .state == "unlocked")' >/dev/null; then
+  jq -cn --arg p "$dir" '{path: $p}'
+else
+  lockbox gui unlock "$dir"
+fi

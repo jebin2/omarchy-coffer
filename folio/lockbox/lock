@@ -1,0 +1,16 @@
+#!/bin/bash
+# Lock Folder: lock a locked folder that is open now, or lock a new one.
+dir=$(realpath -m -- "$1")
+state=$(lockbox status --json | jq -r --arg p "$dir" '.[] | select(.path == $p) | .state')
+case $state in
+  unlocked)
+    if err=$(lockbox lock "$dir" 2>&1); then
+      jq -cn '{notice: "Locked."}'
+    else
+      jq -cn --arg e "$(tail -1 <<<"$err" | sed 's/^lockbox: //')" '{error: ("Still open: " + $e)}'
+      exit 1
+    fi ;;
+  locked) jq -cn '{notice: "Already locked."}' ;;
+  "") lockbox gui lock-folder "$dir" ;;
+  *) jq -cn '{error: "This folder needs attention: run lockbox doctor"}'; exit 1 ;;
+esac

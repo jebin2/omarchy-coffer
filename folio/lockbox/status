@@ -1,0 +1,15 @@
+#!/bin/bash
+# Folio poll: every locked folder as a sidebar item, and a "locked" mark on
+# sidebar rows Folio already has for them.
+set -o pipefail
+lockbox status --json 2>/dev/null | jq -c '{
+  items: [ .[] | {
+    id: .path,
+    name: (.path | split("/") | last),
+    icon: "lock.svg",
+    subtitle: (if .state == "unlocked" then "Unlocked" elif .state == "locked" then "Locked" else "Needs attention" end),
+    details: [["Folder", .path]],
+    open: { run: ["./open", .path] }
+  } ],
+  places: [ .[] | select(.state != "unlocked") | { path: .path, icon: "lock.svg", status: "locked" } ]
+}' || echo '{}'

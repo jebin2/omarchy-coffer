@@ -126,6 +126,12 @@ refute "gocryptfs process for it is gone" bash -c "pgrep -u $EUID -fx '.*gocrypt
 refute "open file no longer readable" cat <&7
 exec 7<&-
 check "folder resealed after force" test "$(mode "$D")" = 555
+lbpw "$P1" unlock "$D" >/dev/null
+(cd "$D/sub dir" && exec sleep 30) & standing=$!
+sleep 0.3
+check "a process merely standing in it doesn't block locking" lb lock "$D"
+refute "  unmounted" mounted "$D"
+kill $standing 2>/dev/null; wait $standing 2>/dev/null
 
 echo "== idle lock reseals the folder"
 echo "idle=2s" >"$LOCKBOX_CONFIG_DIR/config"
@@ -158,8 +164,10 @@ refute "folder containing a locked folder" lbpw "$P1" lock-folder "$HOME/docs"
 refute "already locked" lbpw "$P1" lock-folder "$D"
 (cd "$HOME/docs/Busy" && exec sleep 30) & busy=$!
 sleep 0.3
-refute "folder in use" lbpw "$P1" lock-folder "$HOME/docs/Busy"
 kill $busy 2>/dev/null; wait $busy 2>/dev/null
+echo data >"$HOME/docs/Busy/f"; exec 6<"$HOME/docs/Busy/f"
+refute "folder with an open file" lbpw "$P1" lock-folder "$HOME/docs/Busy"
+exec 6<&-
 python3 -I -c "import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])" "$HOME/docs/Outer/inner/sock"
 refute "folder with a socket" lbpw "$P1" lock-folder "$HOME/docs/Outer"
 refute "Downloads without --yes" bash -c "mkdir -p '$HOME/Downloads' && printf '%s\n' '$P1' | '$LB' --stdin lock-folder '$HOME/Downloads'"

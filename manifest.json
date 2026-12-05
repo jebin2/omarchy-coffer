@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "id": "jebin2.lockbox",
+  "name": "Lockbox",
+  "version": "0.1.0",
+  "author": "jebin2",
+  "license": "MIT",
+  "description": "Lock any folder with a password. Files are encrypted with gocryptfs and unreadable while locked, even by root.",
+  "kinds": ["service"],
+  "keepLoaded": true,
+  "entryPoints": { "service": "Service.qml" }
+}
