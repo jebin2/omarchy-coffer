@@ -20,7 +20,9 @@ RUNTIME=${LOCKBOX_RUNTIME:-${XDG_RUNTIME_DIR:-/tmp/lockbox-$EUID}/lockbox}
 THUMBS=${LOCKBOX_THUMBNAILS:-${XDG_CACHE_HOME:-$HOME/.cache}/thumbnails}
 RECENT=${LOCKBOX_RECENT:-${XDG_DATA_HOME:-$HOME/.local/share}/recently-used.xbel}
 
-ROOT=$(cd "$(dirname "$(realpath "$0")")/.." && pwd)
+# The plugin folder; only setup and uninstall need it (find_root).
+ROOT=""
+find_root() { ROOT=$(cd "$(dirname "$(realpath "$0")")/.." && pwd); }
 
 # Never leave a core dump that could hold a password, and keep everything we
 # create (registry, runtime folders, request files) private to the user.
@@ -68,7 +70,7 @@ setting() { # setting KEY DEFAULT
 # {"version":1,"lockboxes":{"/abs/dir":{"store":..,"mode":"755","state":"ok"}}}
 
 reg_init() {
-  mkdir -p "$CONFIG_DIR" "$RUNTIME"
+  [[ -d $CONFIG_DIR && -d $RUNTIME ]] || mkdir -p "$CONFIG_DIR" "$RUNTIME"
   [[ -f $REGISTRY ]] || echo '{"version":1,"lockboxes":{}}' >"$REGISTRY"
 }
 
@@ -641,6 +643,26 @@ cmd_lock() {
   fi
 }
 
+# Folio's "Locked Folders" poll: every locked folder as a sidebar item, and a
+# "locked" mark on the sidebar rows Folio already has for them.
+# shellcheck disable=SC2016
+FOLIO_STATUS='{
+  items: [ .[] | {
+    id: .path,
+    name: (.path | split("/") | last),
+    icon: "lock.svg",
+    subtitle: (if .state == "unlocked" then "Unlocked"
+               elif .state == "locked" then "Locked"
+               elif (.state == "locking" or .state == "removing") and .progress == "checking" then "Checking the copy…"
+               elif .state == "locking" then ["Locking… %1%", (.progress // 0 | tostring)]
+               elif .state == "removing" then ["Removing the lock… %1%", (.progress // 0 | tostring)]
+               else "Needs attention" end),
+    details: [["Folder", .path]],
+    open: { run: ["./open", .path] }
+  } ],
+  places: [ .[] | select(.state == "locked") | { path: .path, icon: "lock.svg", status: "locked" } ]
+}'
+
 cmd_status() {
   # Folio asks every few seconds: one registry read, one mount-table read,
   # and progress files only while something is being locked or unlocked.
@@ -660,8 +682,12 @@ cmd_status() {
     rows+=("$dir"$'\t'"$shown"$'\t'"$percent")
   done < <(reg_states)
   if (( JSON )); then
+    # --folio: the same list as Folio's poll wants it, in the same jq.
+    local folio='.'
+    (( JSON == 2 )) && folio=$FOLIO_STATUS
     printf '%s\n' "${rows[@]}" | jq -R -s -c '[split("\n")[] | select(length>0) | split("\t")
-      | {path: .[0], state: .[1]} + (if (.[2] // "") == "" then {} elif .[2] == "checking" then {progress: "checking"} else {progress: (.[2] | tonumber)} end)]'
+      | {path: .[0], state: .[1]} + (if (.[2] // "") == "" then {} elif .[2] == "checking" then {progress: "checking"} else {progress: (.[2] | tonumber)} end)]
+      | '"$folio"
   else
     (( ${#rows[@]} )) || { say "No locked folders. Lock one with: lockbox lock-folder DIR"; return 0; }
     printf '%s\n' "${rows[@]}" | awk -F'\t' '{p = ($3 == "" ? "" : ($3 == "checking" ? " (checking)" : " (" $3 "%)")); printf "%-9s %s%s\n", $2, $1, p}'
@@ -858,64 +884,90 @@ any_unlocked() {
   return 1
 }
 
-# The watcher (systemd user service omarchy-lockbox.service). Before every
-# suspend or hibernate it locks every folder; on screen lock it locks them
-# too, giving open files five minutes before forcing.
+# The watcher (systemd user service omarchy-lockbox.service): one bash
+# process. It holds a sleep delay inhibitor and listens for logind's
+# PrepareForSleep: before every suspend or hibernate it locks every folder,
+# then lets go so the sleep goes ahead, and takes it again on waking. Waiting
+# for that signal times out every LOCKBOX_POLL seconds, which is the clock for
+# the screen lock: when the screen locks, so do the folders, a folder with a
+# file open getting LOCKBOX_GRACE seconds before it's forced. Nothing is
+# started between ticks while every folder is locked.
+
+INHIBIT_FD="" INHIBIT_PID=""
+inhibit_take() {
+  [[ -n $INHIBIT_FD ]] && kill -0 "$INHIBIT_PID" 2>/dev/null && return 0
+  inhibit_release
+  local -a inhibitor=(systemd-inhibit --what=sleep --mode=delay --who=Lockbox --why="Lock folders before sleep")
+  [[ -n ${LOCKBOX_NO_INHIBIT:-} ]] && inhibitor=()
+  # The inhibitor lasts as long as cat does: until we close its input.
+  exec {INHIBIT_FD}> >(exec "${inhibitor[@]}" cat >/dev/null 2>&1)
+  INHIBIT_PID=$!
+}
+inhibit_release() {
+  [[ -n $INHIBIT_FD ]] || return 0
+  exec {INHIBIT_FD}>&-
+  INHIBIT_FD=""
+}
+
 cmd_watch() {
-  (
-    while true; do
-      systemd-inhibit --what=sleep --mode=delay --who=Lockbox \
-        --why="Lock folders before sleep" "$0" watch-sleep-once || sleep 2
-    done
-  ) &
-  cmd_watch_screen
-}
-
-# Held under a sleep delay inhibitor: waits for logind's PrepareForSleep,
-# locks everything, and exits, which releases the inhibitor.
-cmd_watch_sleep_once() {
-  local line
-  coproc EVENTS {
-    exec dbus-monitor --system \
-      "type='signal',sender='org.freedesktop.login1',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'"
-  }
-  # shellcheck disable=SC2153 # set by coproc
-  local events_pid=$EVENTS_PID
-  while IFS= read -r line <&"${EVENTS[0]}"; do
-    if [[ $line == *"boolean true"* ]]; then
-      LOCKBOX_URGENT=1 LOCKBOX_NO_NOTIFY=1 "$0" lock --all --force >/dev/null 2>&1 || true
-      break
-    fi
-  done
-  kill "$events_pid" 2>/dev/null || true
-}
-
-cmd_watch_screen() {
-  local poll=${LOCKBOX_POLL:-2} grace=${LOCKBOX_GRACE:-300}
-  local locked_cmd=${LOCKBOX_SCREEN_LOCKED_CMD:-omarchy-hyprland-session-locked}
-  local was_locked=0 pending=0 since=0 last_try=0 rc
+  local poll=${LOCKBOX_POLL:-2}
+  local line="" chunk rc asleep=0
+  # The system bus refuses new-style monitoring to users and dbus-monitor
+  # says so; it falls back to a match rule, which gets broadcast signals
+  # such as PrepareForSleep (checked on dbus-broker).
+  if [[ -n ${LOCKBOX_EVENTS_CMD:-} ]]; then
+    coproc EVENTS { exec bash -c "$LOCKBOX_EVENTS_CMD"; }
+  else
+    coproc EVENTS {
+      exec dbus-monitor --system \
+        "type='signal',sender='org.freedesktop.login1',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'" 2>/dev/null
+    }
+  fi
+  inhibit_take
   while true; do
-    sleep "$poll"
-    if ! any_unlocked; then was_locked=0; pending=0; continue; fi
-    if $locked_cmd >/dev/null 2>&1; then
-      if (( ! was_locked )); then
-        was_locked=1; since=$SECONDS; last_try=$SECONDS
-        rc=0; "$0" lock --all >/dev/null 2>&1 || rc=$?
-        pending=$(( rc == 2 ))
-      elif (( pending )); then
-        if (( SECONDS - since >= grace )); then
-          "$0" lock --all --force >/dev/null 2>&1 || true
-          pending=0
-        elif (( SECONDS - last_try >= 30 )); then
-          last_try=$SECONDS
-          rc=0; LOCKBOX_NO_NOTIFY=1 "$0" lock --all >/dev/null 2>&1 || rc=$?
-          pending=$(( rc == 2 ))
-        fi
-      fi
+    if IFS= read -r -t "$poll" chunk <&"${EVENTS[0]}"; then
+      line+=$chunk
+      case $line in
+        *"boolean true"*)
+          asleep=1
+          LOCKBOX_URGENT=1 LOCKBOX_NO_NOTIFY=1 "$0" lock --all --force >/dev/null 2>&1 || true
+          inhibit_release ;;
+        *"boolean false"*) asleep=0 ;;
+      esac
+      line=""
     else
-      was_locked=0; pending=0
+      rc=$?
+      # The listener ended: exit, and systemd starts the watcher again.
+      (( rc > 128 )) || exit 1
+      # A timeout keeps a half-read line; the rest comes with the next read.
+      line+=$chunk
     fi
+    (( asleep )) || inhibit_take
+    screen_tick
   done
+}
+
+SCREEN_WAS_LOCKED=0 SCREEN_PENDING=0 SCREEN_SINCE=0 SCREEN_LAST_TRY=0
+screen_tick() {
+  local grace=${LOCKBOX_GRACE:-300} rc
+  local locked_cmd=${LOCKBOX_SCREEN_LOCKED_CMD:-omarchy-hyprland-session-locked}
+  if ! any_unlocked; then SCREEN_WAS_LOCKED=0 SCREEN_PENDING=0; return 0; fi
+  if ! $locked_cmd >/dev/null 2>&1; then SCREEN_WAS_LOCKED=0 SCREEN_PENDING=0; return 0; fi
+  if (( ! SCREEN_WAS_LOCKED )); then
+    SCREEN_WAS_LOCKED=1 SCREEN_SINCE=$SECONDS SCREEN_LAST_TRY=$SECONDS
+    rc=0; "$0" lock --all >/dev/null 2>&1 || rc=$?
+    SCREEN_PENDING=$(( rc == 2 ))
+  elif (( SCREEN_PENDING )); then
+    if (( SECONDS - SCREEN_SINCE >= grace )); then
+      "$0" lock --all --force >/dev/null 2>&1 || true
+      SCREEN_PENDING=0
+    elif (( SECONDS - SCREEN_LAST_TRY >= 30 )); then
+      SCREEN_LAST_TRY=$SECONDS
+      rc=0; LOCKBOX_NO_NOTIFY=1 "$0" lock --all >/dev/null 2>&1 || rc=$?
+      SCREEN_PENDING=$(( rc == 2 ))
+    fi
+  fi
+  return 0
 }
 
 # ---------------------------------------------------------------- desktop
@@ -979,6 +1031,7 @@ cmd_open() {
 }
 
 cmd_setup() {
+  find_root
   local data=${XDG_DATA_HOME:-$HOME/.local/share} ok=1
   if ! command -v gocryptfs >/dev/null; then
     say "Installing gocryptfs (asks for your password)…"
@@ -1004,6 +1057,7 @@ cmd_setup() {
 }
 
 cmd_uninstall() {
+  find_root
   local data=${XDG_DATA_HOME:-$HOME/.local/share} dir
   omarchy plugin disable jebin2.lockbox >/dev/null 2>&1 || true
   systemctl --user disable --now omarchy-lockbox.service >/dev/null 2>&1 || true
@@ -1055,6 +1109,7 @@ for a in "$@"; do
     --force) FORCE=1 ;;
     --all) ALL=1 ;;
     --json) JSON=1 ;;
+    --folio) JSON=2 ;;
     --version) echo "lockbox $VERSION"; exit 0 ;;
     -h|--help) usage; exit 0 ;;
     -*) die "unknown option $a" ;;
@@ -1083,8 +1138,6 @@ case $cmd in
   open) need_dir "${1:-}"; cmd_open "$1" ;;
   setup) cmd_setup ;;
   watch) cmd_watch ;;
-  watch-sleep-once) cmd_watch_sleep_once ;;
-  watch-screen) cmd_watch_screen ;;
   uninstall) cmd_uninstall ;;
   *) usage; exit 1 ;;
 esac

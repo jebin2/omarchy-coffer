@@ -143,8 +143,14 @@ refute "nothing can be written after idle unmount" bash -c "echo x > '$D/leak.tx
 rm -f "$LOCKBOX_CONFIG_DIR/config"
 
 echo "== watcher: screen lock"
-export LOCKBOX_SCREEN_LOCKED_CMD="test -e $T/screen-locked" LOCKBOX_POLL=0.3 LOCKBOX_GRACE=3
-"$LB" watch-screen </dev/null >/dev/null 2>&1 & watcher=$!
+# The watcher as the service runs it, with a file for logind's signals and
+# no real sleep inhibitor.
+: >"$T/events"
+export LOCKBOX_SCREEN_LOCKED_CMD="test -e $T/screen-locked" LOCKBOX_POLL=0.3 LOCKBOX_GRACE=3 \
+  LOCKBOX_EVENTS_CMD="exec tail -n0 -f $T/events" LOCKBOX_NO_INHIBIT=1
+"$LB" watch </dev/null >/dev/null 2>&1 & watcher=$!
+sleep 0.5
+check "one watcher process, plus the listener and the inhibitor's cat" test "$(pgrep -P $watcher | wc -l)" -le 2
 lbpw "$P1" unlock "$D" >/dev/null
 sleep 1
 check "stays unlocked while the screen isn't locked" mounted "$D"
@@ -157,8 +163,21 @@ sleep 3.5
 refute "  forced once the grace period is over" mounted "$D"
 exec 5<&-
 rm -f "$T/screen-locked"
-kill $watcher 2>/dev/null; wait $watcher 2>/dev/null
-unset LOCKBOX_SCREEN_LOCKED_CMD LOCKBOX_POLL LOCKBOX_GRACE
+
+echo "== watcher: suspend or hibernate"
+lbpw "$P1" unlock "$D" >/dev/null
+exec 5<"$D/a.txt"; sleep 1
+check "unlocked, a file open, screen not locked" mounted "$D"
+inh=$(pgrep -P $watcher -x cat)
+check "  inhibitor held" test -n "$inh"
+printf 'signal … member=PrepareForSleep\n   boolean true\n' >>"$T/events"; sleep 1.5
+refute "PrepareForSleep(true): locked even with a file open" mounted "$D"
+refute "  inhibitor let go" kill -0 "$inh"
+exec 5<&-
+printf 'signal … member=PrepareForSleep\n   boolean false\n' >>"$T/events"; sleep 1
+check "PrepareForSleep(false): inhibitor taken again" pgrep -P $watcher -x cat
+pkill -P $watcher 2>/dev/null; kill $watcher 2>/dev/null; wait $watcher 2>/dev/null
+unset LOCKBOX_SCREEN_LOCKED_CMD LOCKBOX_POLL LOCKBOX_GRACE LOCKBOX_EVENTS_CMD LOCKBOX_NO_INHIBIT
 
 echo "== going to sleep (hurry mode)"
 lbpw "$P1" unlock "$D" >/dev/null
@@ -193,7 +212,10 @@ check "status shows a percentage while copying" test -n "$seen_pct"
 check "  then that it's checking the copy" test -n "$seen_check"
 check "  and plain locked once done" bash -c "'$LB' status | grep -q '^locked .*/Big\$'"
 refute "  no progress file left" bash -c "ls '$LOCKBOX_RUNTIME/progress/'*.json"
-check "  sidebar shows the percentage" bash -c "echo '[{\"path\":\"/x/Big\",\"state\":\"locking\",\"progress\":42}]' > '$T/fake.json'; PATH='$T/fakebin':\$PATH; mkdir -p '$T/fakebin'; printf '#!/bin/sh\ncat \"$T/fake.json\"\n' > '$T/fakebin/lockbox'; chmod +x '$T/fakebin/lockbox'; '$HERE/folio/lockbox-folders/status' | jq -e '.items[0].subtitle == [\"Locking… %1%\", \"42\"]'"
+prog="$LOCKBOX_RUNTIME/progress/$(echo -n "$HOME/docs/Big" | sha256sum | cut -c1-16).json"
+echo '{"path":"'"$HOME/docs/Big"'","action":"lock","phase":"copying","percent":42,"pid":'"$$"'}' >"$prog"
+check "  sidebar shows the percentage" bash -c "PATH='$(dirname "$LB")':\$PATH '$HERE/folio/lockbox-folders/status' | jq -e --arg p '$HOME/docs/Big' '.items[] | select(.id == \$p) | .subtitle == [\"Locking… %1%\", \"42\"]'"
+rm -f "$prog"
 echo '{"path":"'"$HOME/docs/Big"'","action":"lock","phase":"copying","percent":10,"pid":999999}' >"$LOCKBOX_RUNTIME/progress/stale.json"
 mv "$LOCKBOX_RUNTIME/progress/stale.json" "$LOCKBOX_RUNTIME/progress/$(echo -n "$HOME/docs/Big" | sha256sum | cut -c1-16).json"
 check "a progress file of a process that's gone is ignored" bash -c "'$LB' status | grep -q '^locked .*/Big\$'"

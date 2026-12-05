@@ -1,20 +1,3 @@
 #!/bin/bash
-# Folio poll: every locked folder as a sidebar item, and a "locked" mark on
-# sidebar rows Folio already has for them.
-set -o pipefail
-lockbox status --json 2>/dev/null | jq -c '{
-  items: [ .[] | {
-    id: .path,
-    name: (.path | split("/") | last),
-    icon: "lock.svg",
-    subtitle: (if .state == "unlocked" then "Unlocked"
-               elif .state == "locked" then "Locked"
-               elif (.state == "locking" or .state == "removing") and .progress == "checking" then "Checking the copy…"
-               elif .state == "locking" then ["Locking… %1%", (.progress // 0 | tostring)]
-               elif .state == "removing" then ["Removing the lock… %1%", (.progress // 0 | tostring)]
-               else "Needs attention" end),
-    details: [["Folder", .path]],
-    open: { run: ["./open", .path] }
-  } ],
-  places: [ .[] | select(.state == "locked") | { path: .path, icon: "lock.svg", status: "locked" } ]
-}' || echo '{}'
+# Folio poll (every 5 s): Lockbox builds the whole answer itself.
+lockbox status --folio 2>/dev/null || echo '{}'
