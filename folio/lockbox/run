@@ -1,5 +1,5 @@
 #!/bin/bash
-# Lockbox submenu: FOLIO_TARGET is lock, unlock or remove; $1 is the folder.
+# Lockbox submenu: FOLIO_TARGET is toggle or remove; $1 is the folder.
 dir=$(realpath -m -- "$1")
 state=$(lockbox status --json | jq -r --arg p "$dir" '.[] | select(.path == $p) | .state')
 
@@ -9,19 +9,13 @@ error() { jq -cn --arg e "$1" '{error: $e}'; exit 1; }
 [[ $state == unfinished ]] && error "This folder needs attention: run lockbox doctor"
 
 case ${FOLIO_TARGET:-} in
-  lock)
+  toggle)
     case $state in
+      locked) lockbox gui unlock "$dir" ;;
       unlocked)
         if err=$(lockbox lock "$dir" 2>&1); then notice "Locked."
         else error "$(tail -1 <<<"$err" | sed 's/^lockbox: //; s/^Still unlocked: //')"; fi ;;
-      locked) notice "Already locked." ;;
       *) lockbox gui lock-folder "$dir" ;;
-    esac ;;
-  unlock)
-    case $state in
-      locked) lockbox gui unlock "$dir" ;;
-      unlocked) notice "Already unlocked." ;;
-      *) notice "This folder isn't locked." ;;
     esac ;;
   remove)
     case $state in
