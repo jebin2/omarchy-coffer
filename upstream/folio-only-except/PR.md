@@ -1,4 +1,4 @@
-<!-- DRAFT, not posted. Repo: omacom/folio, branch plugin-items-only-except
+<!-- DRAFT, not opened yet (issue #402 filed 2026-12-06; open the PR once the design is agreed). Repo: omacom/folio, branch plugin-items-only-except
      (patch: 0001-plugin-items-only-except.patch). Review before opening. -->
 
 # Let a plugin offer a submenu entry only for the paths it fits

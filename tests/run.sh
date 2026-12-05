@@ -177,6 +177,28 @@ exec 5<&-
 kill $holder 2>/dev/null; wait $holder 2>/dev/null
 rmdir "$LOCKBOX_RUNTIME/convert-test" 2>/dev/null
 
+echo "== progress while locking a big folder"
+mkdir -p "$HOME/docs/Big"; head -c 300000000 /dev/urandom >"$HOME/docs/Big/big.bin"
+lbpw "$P1" lock-folder "$HOME/docs/Big" >/dev/null 2>&1 & locking=$!
+seen_pct="" seen_check=""
+for _ in $(seq 150); do
+  out=$("$LB" status 2>/dev/null | grep '/Big')
+  [[ $out == locking*%\)* ]] && seen_pct=$out
+  [[ $out == *"(checking)"* ]] && seen_check=1
+  kill -0 $locking 2>/dev/null || break
+  sleep 0.1
+done
+wait $locking
+check "status shows a percentage while copying" test -n "$seen_pct"
+check "  then that it's checking the copy" test -n "$seen_check"
+check "  and plain locked once done" bash -c "'$LB' status | grep -q '^locked .*/Big\$'"
+refute "  no progress file left" bash -c "ls '$LOCKBOX_RUNTIME/progress/'*.json"
+check "  sidebar shows the percentage" bash -c "echo '[{\"path\":\"/x/Big\",\"state\":\"locking\",\"progress\":42}]' > '$T/fake.json'; PATH='$T/fakebin':\$PATH; mkdir -p '$T/fakebin'; printf '#!/bin/sh\ncat \"$T/fake.json\"\n' > '$T/fakebin/lockbox'; chmod +x '$T/fakebin/lockbox'; '$HERE/folio/lockbox-folders/status' | jq -e '.items[0].subtitle == [\"Locking… %1%\", \"42\"]'"
+echo '{"path":"'"$HOME/docs/Big"'","action":"lock","phase":"copying","percent":10,"pid":999999}' >"$LOCKBOX_RUNTIME/progress/stale.json"
+mv "$LOCKBOX_RUNTIME/progress/stale.json" "$LOCKBOX_RUNTIME/progress/$(echo -n "$HOME/docs/Big" | sha256sum | cut -c1-16).json"
+check "a progress file of a process that's gone is ignored" bash -c "'$LB' status | grep -q '^locked .*/Big\$'"
+rm -f "$LOCKBOX_RUNTIME/progress/"*.json
+
 echo "== shared and own passwords"
 mkdir "$HOME/docs/Photos" "$HOME/docs/Diary"; echo p >"$HOME/docs/Photos/p.txt"; echo d >"$HOME/docs/Diary/d.txt"
 check "second folder with the shared password" lbpw "$P1" lock-folder "$HOME/docs/Photos"
@@ -236,7 +258,7 @@ lb lock --all >/dev/null
 
 echo "== scan after losing the registry (reinstall)"
 rm -f "$LOCKBOX_CONFIG_DIR/lockboxes.json"
-check "scan finds them again" bash -c "'$LB' scan '$HOME' | grep -q '5 new'"
+check "scan finds them again" bash -c "'$LB' scan '$HOME' | grep -q '6 new'"
 check "  and they unlock" lbpw "$P1" unlock "$D"
 lb lock --all >/dev/null
 

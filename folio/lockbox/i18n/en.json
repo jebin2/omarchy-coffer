@@ -6,5 +6,6 @@
   "Lock removed.": "Lock removed.",
   "This folder needs attention: run lockbox doctor": "This folder needs attention: run lockbox doctor",
   "Lock / Unlock": "Lock / Unlock",
-  "Remove Lock": "Remove Lock"
+  "Remove Lock": "Remove Lock",
+  "Lockbox is still working on this folder": "Lockbox is still working on this folder"
 }

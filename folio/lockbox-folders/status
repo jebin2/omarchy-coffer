@@ -7,9 +7,14 @@ lockbox status --json 2>/dev/null | jq -c '{
     id: .path,
     name: (.path | split("/") | last),
     icon: "lock.svg",
-    subtitle: (if .state == "unlocked" then "Unlocked" elif .state == "locked" then "Locked" else "Needs attention" end),
+    subtitle: (if .state == "unlocked" then "Unlocked"
+               elif .state == "locked" then "Locked"
+               elif (.state == "locking" or .state == "removing") and .progress == "checking" then "Checking the copy…"
+               elif .state == "locking" then ["Locking… %1%", (.progress // 0 | tostring)]
+               elif .state == "removing" then ["Removing the lock… %1%", (.progress // 0 | tostring)]
+               else "Needs attention" end),
     details: [["Folder", .path]],
     open: { run: ["./open", .path] }
   } ],
-  places: [ .[] | select(.state != "unlocked") | { path: .path, icon: "lock.svg", status: "locked" } ]
+  places: [ .[] | select(.state == "locked") | { path: .path, icon: "lock.svg", status: "locked" } ]
 }' || echo '{}'

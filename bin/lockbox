@@ -264,6 +264,80 @@ make_locked_shell() { # DIR MODE: empty read-only folder with the placeholder
   chmod 555 -- "$dir"
 }
 
+# ---------------------------------------------------------------- progress
+# A Lock Folder or Remove Lock under way keeps $RUNTIME/progress/<id>.json
+# ({path, action, phase, percent, pid}) for `status`, Folio's sidebar and the
+# bar, and shows itself: one line in a terminal, else a notification that
+# updates in place.
+
+PROG_FILE="" PROG_DIR_PATH="" PROG_ACTION="" PROG_NOTIFY_ID="" PROG_LAST="" PROG_LAST_TIME=0
+
+progress_id() { echo -n "$1" | sha256sum | cut -c1-16; }
+
+progress_start() { # progress_start ACTION DIR
+  PROG_ACTION=$1 PROG_DIR_PATH=$2
+  mkdir -p -m 700 -- "$RUNTIME/progress"
+  PROG_FILE="$RUNTIME/progress/$(progress_id "$2").json"
+  PROG_NOTIFY_ID=""
+  progress_update starting 0
+}
+
+progress_title() {
+  local name; name=$(basename -- "$PROG_DIR_PATH")
+  case $PROG_ACTION in
+    lock) echo "Locking $name" ;;
+    remove) echo "Removing the lock from $name" ;;
+  esac
+}
+
+progress_update() { # progress_update PHASE PERCENT
+  local phase=$1 percent=$2 shown
+  [[ -n $PROG_FILE ]] || return 0
+  jq -cn --arg p "$PROG_DIR_PATH" --arg a "$PROG_ACTION" --arg ph "$phase" --argjson pc "$percent" --argjson pid "$$" \
+    '{path: $p, action: $a, phase: $ph, percent: $pc, pid: $pid}' >"$PROG_FILE.tmp" && mv -f "$PROG_FILE.tmp" "$PROG_FILE"
+  case $phase in
+    copying) shown="$(progress_title)… $percent%" ;;
+    checking) shown="$(progress_title): checking the copy…" ;;
+    *) shown="$(progress_title)…" ;;
+  esac
+  [[ $shown == "$PROG_LAST" ]] && return 0
+  # At most one update a second, apart from changes of phase.
+  if [[ $phase == copying && $PROG_LAST == *%* ]] && (( SECONDS == PROG_LAST_TIME )); then return 0; fi
+  PROG_LAST=$shown PROG_LAST_TIME=$SECONDS
+  if interactive; then
+    printf '\r\033[K%s' "$shown" >&2
+  elif [[ -z ${LOCKBOX_NO_NOTIFY:-} ]]; then
+    local -a replace=()
+    [[ -n $PROG_NOTIFY_ID ]] && replace=(-r "$PROG_NOTIFY_ID")
+    PROG_NOTIFY_ID=$(notify-send -p "${replace[@]}" -a Lockbox -i folder-locked "Lockbox" "$shown" 2>/dev/null) || PROG_NOTIFY_ID=""
+  fi
+}
+
+progress_end() { # progress_end MESSAGE
+  [[ -n $PROG_FILE ]] || return 0
+  rm -f -- "$PROG_FILE"
+  PROG_FILE=""
+  if interactive; then
+    printf '\r\033[K' >&2
+  elif [[ -z ${LOCKBOX_NO_NOTIFY:-} && -n $1 ]]; then
+    local -a replace=()
+    [[ -n $PROG_NOTIFY_ID ]] && replace=(-r "$PROG_NOTIFY_ID")
+    notify-send "${replace[@]}" -a Lockbox -i folder-locked "Lockbox" "$1" 2>/dev/null || true
+  fi
+}
+
+# rsync SRC/ DST/ with progress: rsync's own running percentage.
+copy_with_progress() { # copy_with_progress SRC DST
+  local line pct
+  rsync -aHX --numeric-ids --info=progress2 --no-inc-recursive -- "$1/" "$2/" |
+    tr '\r' '\n' | while IFS= read -r line; do
+      [[ $line =~ [[:space:]]([0-9]{1,3})%[[:space:]] ]] || continue
+      pct=${BASH_REMATCH[1]}
+      progress_update copying "$pct"
+    done
+  return "${PIPESTATUS[0]}"
+}
+
 # ---------------------------------------------------------------- checks
 
 refuse_path() { # why DIR can't be locked, or nothing
@@ -357,6 +431,8 @@ cmd_lock_folder() {
   fi
 
   say "Locking $dir…"
+  progress_start lock "$dir"
+  trap 'PW=""; progress_end "Locking $(basename -- "$dir") stopped: run lockbox doctor if it says so"' EXIT
   mkdir -m 700 -- "$store"
   reg_add "$dir" "$store" "$mode" creating
   printf '%s\n' "$PW" | gocryptfs -init -q -- "$store" >/dev/null || { rollback_create "$dir"; die "could not create the encrypted store"; }
@@ -367,10 +443,11 @@ cmd_lock_folder() {
   err=$(mount_store "$store" "$tmp" 0) || { rollback_create "$dir"; die "could not open the new store: $err"; }
 
   # Copy in, then verify both content (checksums) and metadata, both ways.
-  if ! rsync -aHX --numeric-ids -- "$dir/" "$tmp/"; then
+  if ! copy_with_progress "$dir" "$tmp"; then
     fusermount3 -u -- "$tmp" || true; rollback_create "$dir"; die "copy failed; $dir is untouched"
   fi
   local diff
+  progress_update checking 100
   diff=$(rsync -aHXc --numeric-ids --delete -n --out-format='%i %n' -- "$dir/" "$tmp/" | grep -v ' \./$' || true)
   if [[ -n $diff ]]; then
     fusermount3 -u -- "$tmp" || true; rollback_create "$dir"
@@ -391,6 +468,8 @@ cmd_lock_folder() {
 
   rm -rf --one-file-system -- "$old"
   reg_set "$dir" state ok
+  trap 'PW=""' EXIT
+  progress_end "Locked $(basename -- "$dir")"
   say "Locked $dir"
 
   if interactive && (( ! USE_STDIN )); then
@@ -519,21 +598,26 @@ cmd_lock() {
 }
 
 cmd_status() {
-  local dir state shown
+  local dir state shown prog percent
   local -a rows=()
   while IFS= read -r dir; do
     [[ -z $dir ]] && continue
-    state=$(reg_get "$dir" state)
-    if [[ $state != ok ]]; then shown="unfinished"
+    state=$(reg_get "$dir" state) percent=""
+    prog="$RUNTIME/progress/$(progress_id "$dir").json"
+    if [[ -f $prog ]] && kill -0 "$(jq -r '.pid // 0' "$prog" 2>/dev/null)" 2>/dev/null; then
+      shown=$(jq -r 'if .action == "remove" then "removing" else "locking" end' "$prog")
+      percent=$(jq -r 'if .phase == "checking" then "checking" else (.percent | tostring) end' "$prog")
+    elif [[ $state != ok ]]; then shown="unfinished"
     elif is_mounted "$dir"; then shown="unlocked"
     else shown="locked"; fi
-    rows+=("$dir"$'\t'"$shown")
+    rows+=("$dir"$'\t'"$shown"$'\t'"$percent")
   done < <(reg_dirs)
   if (( JSON )); then
-    printf '%s\n' "${rows[@]}" | jq -R -s -c '[split("\n")[] | select(length>0) | split("\t") | {path: .[0], state: .[1]}]'
+    printf '%s\n' "${rows[@]}" | jq -R -s -c '[split("\n")[] | select(length>0) | split("\t")
+      | {path: .[0], state: .[1]} + (if (.[2] // "") == "" then {} elif .[2] == "checking" then {progress: "checking"} else {progress: (.[2] | tonumber)} end)]'
   else
     (( ${#rows[@]} )) || { say "No locked folders. Lock one with: lockbox lock-folder DIR"; return 0; }
-    printf '%s\n' "${rows[@]}" | awk -F'\t' '{printf "%-9s %s\n", $2, $1}'
+    printf '%s\n' "${rows[@]}" | awk -F'\t' '{p = ($3 == "" ? "" : ($3 == "checking" ? " (checking)" : " (" $3 "%)")); printf "%-9s %s%s\n", $2, $1, p}'
   fi
 }
 
@@ -557,10 +641,13 @@ cmd_remove_lock() {
   PW=""
   say "Removing the lock from $dir…"
   mkdir -m 700 -- "$out"
-  if ! rsync -aHX --numeric-ids -- "$tmp/" "$out/"; then
+  progress_start remove "$dir"
+  trap 'PW=""; progress_end "Removing the lock from $(basename -- "$dir") stopped: it is still locked"' EXIT
+  if ! copy_with_progress "$tmp" "$out"; then
     fusermount3 -u -- "$tmp"; rm -rf --one-file-system -- "$out"; die "copy failed; still locked"
   fi
   local diff
+  progress_update checking 100
   diff=$(rsync -aHXc --numeric-ids --delete -n --out-format='%i %n' -- "$tmp/" "$out/" | grep -v ' \./$' || true)
   fusermount3 -u -- "$tmp" && rmdir -- "$tmp"
   [[ -z $diff ]] || { rm -rf --one-file-system -- "$out"; die "verification failed; still locked"; }
@@ -574,6 +661,8 @@ cmd_remove_lock() {
   chmod "$mode" -- "$dir"
   rm -rf --one-file-system -- "$store"
   reg_del "$dir"
+  trap 'PW=""' EXIT
+  progress_end "Removed the lock from $(basename -- "$dir")"
   say "Removed the lock: $dir is a plain folder again"
 }
 

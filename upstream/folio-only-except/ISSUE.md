@@ -1,4 +1,4 @@
-<!-- DRAFT, not posted. Repo: omacom/folio. Review before filing. -->
+<!-- FILED 2026-12-06 as https://github.com/omacom/folio/issues/402 -->
 
 # Plugin submenus: offer an entry only for the paths it fits
 

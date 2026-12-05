@@ -1,6 +1,6 @@
 {
   "folio": 1,
   "requires": ["lockbox", "jq"],
-  "poll": { "command": ["./status"], "every": 10 },
+  "poll": { "command": ["./status"], "every": 5 },
   "section": { "title": "Locked Folders" }
 }

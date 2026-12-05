@@ -7,6 +7,7 @@ notice() { jq -cn --arg n "$1" '{notice: $n}'; }
 error() { jq -cn --arg e "$1" '{error: $e}'; exit 1; }
 
 [[ $state == unfinished ]] && error "This folder needs attention: run lockbox doctor"
+[[ $state == locking || $state == removing ]] && error "Lockbox is still working on this folder"
 
 case ${FOLIO_TARGET:-} in
   toggle)

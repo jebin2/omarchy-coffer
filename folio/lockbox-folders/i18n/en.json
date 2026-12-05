@@ -4,5 +4,8 @@
   "Unlocked": "Unlocked",
   "Needs attention": "Needs attention",
   "Folder": "Folder",
-  "locked": "locked"
+  "locked": "locked",
+  "Checking the copy…": "Checking the copy…",
+  "Locking… %1%": "Locking… %1%",
+  "Removing the lock… %1%": "Removing the lock… %1%"
 }
