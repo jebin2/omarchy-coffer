@@ -5,7 +5,7 @@ files are encrypted with [gocryptfs](https://github.com/rfjakob/gocryptfs) and
 only readable while unlocked, not even by root while locked.
 
 Status: early. The `lockbox` command, the password box, the Folio menu and
-the watcher work; the bar icon is still to come.
+the watcher and the bar icon work.
 
 Folders lock again on their own: after 10 minutes unused, before every
 suspend or hibernate, at logout, and when the screen locks (a folder with a
@@ -17,7 +17,12 @@ See [DESIGN.md](DESIGN.md).
 ```bash
 omarchy plugin add https://github.com/jebin2/omarchy-lockbox.git --enable
 ~/.config/omarchy/plugins/jebin2.lockbox/bin/lockbox setup
+omarchy bar put jebin2.lockbox --section right
+omarchy restart shell
 ```
+
+The restart matters: a running shell doesn't see plugin files added after it
+started, and reports the bar icon as "File name case mismatch".
 
 `setup` installs gocryptfs if needed, puts `lockbox` on your PATH, adds the
 Folio menu (a Lockbox submenu on every folder with Lock / Unlock and Remove

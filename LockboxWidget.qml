@@ -49,7 +49,7 @@ BarWidget {
       paths = []
     }
     paths.sort(function(a, b) { return baseName(a).localeCompare(baseName(b)) })
-    registered = paths.slice(0, 200) + " cfg=" + root.configDir)
+    registered = paths.slice(0, 200)
   }
 
   function readMounts(text) {
@@ -60,7 +60,7 @@ BarWidget {
       if (fields.length > 2 && fields[2] === "fuse.gocryptfs")
         found[unescapeMount(fields[1])] = true
     }
-    mounted = found.length + " text=" + String(text).length)
+    mounted = found
   }
 
   FileView {
