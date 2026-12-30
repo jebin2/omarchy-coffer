@@ -20,5 +20,6 @@
   "menu.none": "No locked folders yet. In Folio, right-click a folder › Coffer › Lock / Unlock.",
   "menu.unlock": "Unlock %1",
   "menu.lock": "Lock %1",
-  "menu.lockAll": "Lock All"
+  "menu.lockAll": "Lock All",
+  "menu.remove": "Remove Lock from %1"
 }

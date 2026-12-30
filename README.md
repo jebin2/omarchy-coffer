@@ -13,7 +13,7 @@ app.
 - **One password for all your locked folders**, or a separate one for any
   folder.
 - **A lock in the bar** that opens while any folder is unlocked, with a menu to
-  unlock or lock each one.
+  unlock or lock each one, or remove its lock.
 
 ## Install
 
@@ -39,8 +39,10 @@ notification and in the sidebar. **Remove Lock** turns it back into a plain
 folder. The **Locked Folders** section in the sidebar lists them all; click one
 to unlock and open it.
 
-**From the bar:** click the lock for **Unlock NAME** / **Lock NAME** and
-**Lock All**. Middle-click locks everything.
+**From the bar:** click the lock for a list of your locked folders, each with
+two icons: lock or unlock it, and remove its lock (back to a plain folder,
+after asking for the password). Point at an icon to see what it does.
+Middle-click the lock to lock everything.
 
 **From a locked folder:** it holds a single file, *Locked - open to
 unlock.coffer*. Open it from any file manager to get the password box.
